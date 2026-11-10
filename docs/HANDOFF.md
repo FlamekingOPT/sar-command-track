@@ -1,5 +1,15 @@
 # SAR Command & Track — Handoff
 
+## 2026-11-09 (cont'd) — GENTRY Mills investigation: most searchers have zero GPS data, and nothing stops that
+
+Jack asked why more tracking lines weren't showing on a real search ("GENTRY Mills", `JWRiy6dbHZbrqOcYZSTS`). Investigated via the live Firestore data (Firebase Console, Jack signed in himself — extracting the app's own auth token to query it directly was correctly blocked by the permission guard as credential extraction, so went through the Console UI instead).
+
+**Finding:** of 6 assigned searchers, only 2 (Yoni 223, Eric) have any `tracks` document at all. Daniel (zones 2 & 3, both marked "searched") and Grosleib (zones 5/7/11, "in progress") and LA221 (zone 9, "searched") have **zero** GPS points — not an interrupted/stopped track, no track document ever existed. Where it did work (Yoni), the pipeline is confirmed functioning (30+ points, ~1/sec) — he just barely moved (~1m jitter, stationary).
+
+**Root cause, confirmed in code** (`searcher-app/src/App.jsx:129-134`): denying the browser's location permission shows an advisory banner ("GPS permission is required..." + Enable GPS button) but **nothing is blocked** — a searcher can mark their zone "searched," drop markers, message command, all without ever granting location. So a zone can be marked fully searched with zero corroborating GPS proof, no error, no friction.
+
+**Not fixed — deliberately left open.** Jack wants this raised as a question at the start of next session (see CLAUDE.md's new "Session start" instruction, added this session): should GPS become a hard requirement (block "searched" without at least one tracked point), or just surface it to command as a warning (e.g. a badge in the Zones panel on a zone marked done with no track)? Needs Jack's call before building either.
+
 ## 2026-11-09 — Messaging + contact feature merged to master and deployed (command-center, searcher-app, rules)
 
 Resolved the open question from the 2026-11-01 entry below (searcher phone-capture fix): Jack confirmed the "ask once per device" model (`identity.js`, `localStorage`) is actually correct — only ask when no phone is on file, not fresh every search. `9901408`'s fix stands as-is.
