@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "dev:zonetest": "vite --mode zonetest",
+    "build:zonetest": "vite build --mode zonetest",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "vitest run"

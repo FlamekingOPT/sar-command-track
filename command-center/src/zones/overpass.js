@@ -55,7 +55,7 @@ const OVERPASS_ENDPOINTS = [
 ];
 const OVERPASS_TIMEOUT_MS = 20000;
 
-async function queryOverpass(query) {
+export async function queryOverpass(query) {
   let lastError;
   for (const endpoint of OVERPASS_ENDPOINTS) {
     const controller = new AbortController();
@@ -81,7 +81,7 @@ async function queryOverpass(query) {
 // DETAIL_LEVELS, since they matter to local refinement regardless of zoning
 // LOD. highway=path|footway rides along so a feature's internal paths are
 // available too — see buildBlocks' local-refinement branch (Task 3).
-function buildQuery([west, south, east, north], detail) {
+export function buildQuery([west, south, east, north], detail) {
   return `[out:json][timeout:25];
 (
   way["highway"~"${DETAIL_LEVELS[detail]}"](${south},${west},${north},${east});

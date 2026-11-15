@@ -5,6 +5,8 @@ import { ZonePanel } from '../ui/ZonePanel';
 import { PinForm } from '../ui/PinForm';
 import { allocateZoneCounts, orderZonesForNumbering } from '../zones/subdivider';
 import { gridZones } from '../zones/grid';
+import { cellZones } from '../zones/cellZones';
+import { fetchCellInputs } from '../zones/cellInputs';
 import { validateZonePolygon, zonesToGenerate } from '../zones/reshape';
 import { createZones, updateZoneStatus, updateZonePolygon, deleteZone, watchZones, deleteZonesForBoundary } from '../firebase/zones';
 import { updateSearchBoundaries, updateSearchCommandBase, publishSearch, completeSearch, watchSearch } from '../firebase/searches';
@@ -15,6 +17,10 @@ import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
 
 const DAY_ID = 'day-1';
+// TEST VERSION switch. Only a build made with VITE_ZONE_TEST=1 (the preview
+// site) can reach the cell-based zone prototype; the live build always uses
+// the plain grid. Do not set this for the live site until Jack signs off.
+const ZONE_TEST = import.meta.env.VITE_ZONE_TEST === '1';
 
 export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [searchName, setSearchName] = useState('');
@@ -22,6 +28,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [drawMode, setDrawMode] = useState('idle');
   const [boundaries, setBoundaries] = useState([]);
   const [zoneCount, setZoneCount] = useState(25);
+  const [zoneMethod, setZoneMethod] = useState(ZONE_TEST ? 'cells' : 'grid');
   const [generateNotice, setGenerateNotice] = useState('');
   const [generatingZones, setGeneratingZones] = useState(false);
   const [generatingStatus, setGeneratingStatus] = useState('');
@@ -278,10 +285,41 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
       const notices = [];
       const alloc = allocateZoneCounts(remaining, targets.map(t => turf.area(t.feature)));
       const all = []; // { poly, boundaryId } across every target boundary
-      targets.forEach((t, i) => {
-        const polys = gridZones(t.feature, alloc[i]);
-        for (const p of polys) all.push({ poly: p, boundaryId: t.id });
-      });
+      if (ZONE_TEST && zoneMethod === 'cells') {
+        // Prototype: street-effort-balanced zones that respect freeways/rivers.
+        const info = [];
+        for (let i = 0; i < targets.length; i++) {
+          const t = targets[i];
+          const inputs = await fetchCellInputs(t.feature, {
+            onProgress: (done, total) => setGeneratingStatus(`Loading streets ${done}/${total}…`),
+          });
+          setGeneratingStatus('Building zones…');
+          await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
+          const started = performance.now();
+          const { zones: made, stats } = cellZones(t.feature, alloc[i], inputs);
+          for (const z of made) {
+            // A zone in several pieces is saved as one zone per piece, so
+            // every stored zone stays a plain Polygon like the grid's.
+            const parts = z.geometry.type === 'MultiPolygon'
+              ? z.geometry.coordinates.map(c => turf.polygon(c))
+              : [turf.polygon(z.geometry.coordinates)];
+            for (const p of parts) all.push({ poly: p, boundaryId: t.id });
+          }
+          const efforts = made.map(z => z.properties.effort).filter(e => e > 0);
+          const spread = efforts.length ? Math.max(...efforts) / Math.min(...efforts) : 0;
+          info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
+            + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
+            + `${stats.compartments} compartments, ${Math.round(performance.now() - started)} ms`
+            + (inputs.fromOverpass ? `, ${inputs.fromOverpass}/${inputs.tiles} tiles from live Overpass` : ''));
+          console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
+        }
+        notices.push(`TEST generator: ${info.join(' | ')}.`);
+      } else {
+        targets.forEach((t, i) => {
+          const polys = gridZones(t.feature, alloc[i]);
+          for (const p of polys) all.push({ poly: p, boundaryId: t.id });
+        });
+      }
 
       if (all.length) {
         // Numbering reads like a page ACROSS all boundaries: north rows first,
@@ -340,6 +378,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+      {ZONE_TEST && (
+        <div style={{ background: '#f59e0b', color: '#1e293b', fontWeight: 700, fontSize: 13, textAlign: 'center', padding: '3px 8px' }}>
+          TEST VERSION — zone generator prototype. Uses the REAL database: name test searches "TEST".
+        </div>
+      )}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '8px 16px', background: '#1e293b', color: '#f8fafc', alignItems: 'center' }}>
         <button onClick={onBack} style={{ background: 'transparent', padding: '4px 8px' }}>← Searches</button>
         <span style={{ fontWeight: 700, marginRight: 8 }}>{searchName || 'SAR Command'}</span>
@@ -444,6 +487,15 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
               type="number" min={1} value={zoneCount}
               onChange={e => setZoneCount(Math.max(1, Number(e.target.value)))}
               style={{ width: 64, padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }} />
+            {ZONE_TEST && (
+              <select
+                value={zoneMethod} onChange={e => setZoneMethod(e.target.value)}
+                title="Test version only: which zone generator to use"
+                style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
+                <option value="cells">New: street-aware (test)</option>
+                <option value="grid">Current: plain grid (live)</option>
+              </select>
+            )}
             <button
               onClick={handleGenerateZones}
               disabled={generatingZones}
