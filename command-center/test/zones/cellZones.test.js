@@ -104,6 +104,69 @@ describe('cellZones', () => {
     expect(a).toEqual(b);
   });
 
+  // Share of zone-to-zone edge length lying on a line of the 16x16 street grid.
+  function shareOnGridStreets(zones) {
+    const tol = 0.00004; // ~4 m
+    const dLat = (N - S) / 16, dLng = (E - W) / 16;
+    const offGrid = (v, origin, step) => Math.abs((v - origin) / step - Math.round((v - origin) / step)) * step;
+    let on = 0, total = 0;
+    for (const z of zones) {
+      const ring = z.geometry.coordinates[0];
+      for (let i = 0; i + 1 < ring.length; i++) {
+        const [x1, y1] = ring[i], [x2, y2] = ring[i + 1];
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        const edge = 0.0002; // skip edges along the search boundary itself
+        if (mx - W < edge || E - mx < edge || my - S < edge || N - my < edge) continue;
+        const len = turf.distance([x1, y1], [x2, y2], { units: 'meters' });
+        total += len;
+        const onLat = [y1, y2, my].every(y => offGrid(y, S, dLat) < tol);
+        const onLng = [x1, x2, mx].every(x => offGrid(x, W, dLng) < tol);
+        if (onLat || onLng) on += len;
+      }
+    }
+    return on / total;
+  }
+
+  it('puts most zone-to-zone edges on streets', () => {
+    // Real street data has a shared point at every intersection; the border
+    // can only turn a corner where one exists, so build the grid that way.
+    const noded = [];
+    for (let i = 0; i <= 16; i++) {
+      const lat = S + ((N - S) * i) / 16, lng = W + ((E - W) * i) / 16;
+      const row = [], col = [];
+      for (let j = 0; j <= 16; j++) {
+        row.push([W + ((E - W) * j) / 16, lat]);
+        col.push([lng, S + ((N - S) * j) / 16]);
+      }
+      noded.push(turf.lineString(row), turf.lineString(col));
+    }
+    const snapped = cellZones(square, 12, { streetLines: noded });
+    const hex = cellZones(square, 12, { streetLines: noded, snapToStreets: false });
+    expect(snapped.stats.routedEdges).toBeGreaterThan(0);
+    expect(snapped.stats.snappedCorners).toBeGreaterThan(0);
+    expect(hex.stats.snappedCorners).toBe(0);
+    expect(shareOnGridStreets(hex.zones)).toBeLessThan(0.2);
+    expect(shareOnGridStreets(snapped.zones)).toBeGreaterThan(0.6);
+  });
+
+  it('stays gap-free and overlap-free when snapping to diagonal, irregular streets', () => {
+    const lines = [];
+    for (let i = -20; i <= 20; i++) { // two skewed families crossing at odd angles
+      const o = i * 0.0017;
+      lines.push(turf.lineString([[W - 0.01, S + o], [E + 0.01, S + o + 0.021]]));
+      lines.push(turf.lineString([[W + o, N + 0.01], [W + o + 0.013, S - 0.01]]));
+    }
+    const { zones, stats } = cellZones(square, 14, { streetLines: lines });
+    expect(zones).toHaveLength(14);
+    expect(stats.snappedCorners).toBeGreaterThan(0);
+    const area = turf.area(square);
+    const covered = zones.reduce((s, z) => s + turf.area(z), 0);
+    expect(covered / area).toBeGreaterThan(0.999);
+    expect(covered / area).toBeLessThan(1.001);
+    expect(overlapArea(zones) / area).toBeLessThan(1e-6);
+    expect(zones.every(z => z.geometry.type === 'Polygon')).toBe(true);
+  });
+
   it('returns single-part zones on a simple boundary', () => {
     const { zones, stats } = cellZones(square, 12, { streetLines: streets });
     expect(stats.multipart).toBe(0);

@@ -1,8 +1,9 @@
 import * as turf from '@turf/turf';
 
-// PROTOTYPE — nothing in the live app imports this file. Production zone
-// generation is grid.js (see SearchDetail.jsx). Do not wire this in until it
-// has been field-tested on a test version (Jack, 2026-11-15).
+// PROTOTYPE — the live build never runs this file. Production zone generation
+// is grid.js; SearchDetail.jsx reaches this only in a VITE_ZONE_TEST=1 build
+// (the test site). Do not enable it on the live site until it has been
+// field-tested on the test version (Jack, 2026-11-15).
 //
 // Cell-based zone generation. Every earlier street-aware generator turned
 // street LINES into block POLYGONS (turf.polygonize) and then merged blocks;
@@ -16,7 +17,8 @@ import * as turf from '@turf/turf';
 //      (freeway, river) passes between their centres
 //   4. cluster hexagons into compact, effort-balanced zones, one barrier-
 //      separated compartment at a time
-//   5. trace each cluster's outline and clip it to the boundary
+//   5. trace each cluster's outline, slide its corners onto the nearest
+//      street so zone edges follow streets, and clip it to the boundary
 //
 // Zones are unions of disjoint hexagons, so they cannot overlap, and every
 // hexagon belongs to exactly one zone, so there are no holes.
@@ -31,6 +33,24 @@ export const MAX_CELLS = 20000;
 // (freeway medians, ramp gores).
 export const MIN_COMPARTMENT_SHARE = 0.4;
 const KMEANS_ITERATIONS = 80;
+// Street snapping: a zone corner moves to the nearest street/barrier point
+// within this many cell radii. Corners farther from any street stay put.
+export const SNAP_RADIUS_CELLS = 1;
+// Two zone edges that do not share a corner must stay this far apart after
+// snapping; a snap that breaks this is undone.
+const SNAP_MIN_GAP_M = 1.5;
+// A corner this close to the straight line between its two neighbours is
+// dropped (it adds nothing but an extra drag handle).
+const SNAP_COLLINEAR_M = 0.75;
+const SNAP_MAX_PASSES = 60;
+// Border refinement (before snapping): a border link with no street between
+// the two cells costs 1, one with a street costs this much (so borders still
+// prefer to be short). Cells swap zones while that lowers the total cost.
+const STREET_BORDER_COST = 0.15;
+// A swap may not push a zone's effort outside this band around its target
+// (unless it moves the zone back toward the band).
+const REFINE_EFFORT_BAND = 0.08;
+const REFINE_PASSES = 12;
 
 const SQRT3 = Math.sqrt(3);
 // Edge i runs from vertex i to vertex i+1 (vertices at 0°, 60°, …); the
@@ -117,9 +137,12 @@ function allocate(total, weights) {
  * @param zoneCount requested number of zones
  * @param streetLines  LineString features — every street that counts as search effort
  * @param barrierLines LineString features zones must not straddle (freeways, rivers)
+ * @param snapToStreets move zone corners onto nearby streets (default on)
  * @returns {{ zones: Feature[], stats: object }}
  */
-export function cellZones(boundary, zoneCount, { streetLines = [], barrierLines = [], cellsPerZone = CELLS_PER_ZONE } = {}) {
+export function cellZones(boundary, zoneCount, {
+  streetLines = [], barrierLines = [], cellsPerZone = CELLS_PER_ZONE, snapToStreets = true,
+} = {}) {
   const count = Math.max(1, Math.floor(zoneCount));
   const { toXY, toLngLat } = makeProjection(boundary);
   const polys = polygonsOf(boundary).map(rings => rings.map(ring => ring.map(toXY)));
@@ -271,6 +294,51 @@ export function cellZones(boundary, zoneCount, { streetLines = [], barrierLines 
     }
   }
 
+  // Links with a street (or barrier) running between the two cell centres:
+  // the places a zone border can sit on a street.
+  const streetLink = new Uint8Array(n * 6);
+  const snapSegs = []; // every street + barrier segment near the boundary, in metres
+  if (snapToStreets) {
+    const sb = new Map();
+    for (const line of [...streetLines, ...barrierLines]) {
+      for (const coords of lineCoords(line)) {
+        for (let i = 0; i + 1 < coords.length; i++) {
+          const [ax, ay] = toXY(coords[i]), [bx, by] = toXY(coords[i + 1]);
+          if (Math.max(ax, bx) < minX - B || Math.min(ax, bx) > maxX + B
+            || Math.max(ay, by) < minY - B || Math.min(ay, by) > maxY + B) continue;
+          const seg = [ax, ay, bx, by];
+          snapSegs.push(seg);
+          const gx0 = Math.floor(Math.min(ax, bx) / B), gx1 = Math.floor(Math.max(ax, bx) / B);
+          const gy0 = Math.floor(Math.min(ay, by) / B), gy1 = Math.floor(Math.max(ay, by) / B);
+          for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
+            const key = `${gx},${gy}`;
+            let list = sb.get(key);
+            if (!list) sb.set(key, (list = []));
+            list.push(seg);
+          }
+        }
+      }
+    }
+    for (let i = 0; i < n && sb.size; i++) {
+      for (let d = 0; d < 3; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0) continue;
+        const a = cells[i], b = cells[j];
+        const gx0 = Math.floor(Math.min(a.x, b.x) / B), gx1 = Math.floor(Math.max(a.x, b.x) / B);
+        const gy0 = Math.floor(Math.min(a.y, b.y) / B), gy1 = Math.floor(Math.max(a.y, b.y) / B);
+        let hit = false;
+        for (let gx = gx0; gx <= gx1 && !hit; gx++) for (let gy = gy0; gy <= gy1 && !hit; gy++) {
+          const list = sb.get(`${gx},${gy}`);
+          if (!list) continue;
+          for (const sg of list) {
+            if (segmentsCross(a.x, a.y, b.x, b.y, sg[0], sg[1], sg[2], sg[3])) { hit = true; break; }
+          }
+        }
+        if (hit) { streetLink[i * 6 + d] = 1; streetLink[j * 6 + d + 3] = 1; }
+      }
+    }
+  }
+
   // ---- 4. compartments ----------------------------------------------------
   const comp = new Int32Array(n).fill(-1);
   let compCount = 0;
@@ -334,13 +402,20 @@ export function cellZones(boundary, zoneCount, { streetLines = [], barrierLines 
 
   // ---- 5. balanced clustering per compartment -----------------------------
   let zoneTotal = 0;
+  const zoneTarget = []; // fair effort share of each zone within its compartment
   compList.forEach((list, ci) => {
     const k = Math.min(alloc[ci], list.length);
+    for (let z = 0; z < k; z++) zoneTarget.push(compEffort[ci] / k);
     const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, compEffort[ci], cellArea);
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
   repairContiguity(cells, nb, blocked);
+  let refineMoves = 0;
+  if (snapToStreets && snapSegs.length) {
+    refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, zoneTarget);
+    if (refineMoves) repairContiguity(cells, nb, blocked);
+  }
 
   // ---- 6. outlines ---------------------------------------------------------
   const byZone = new Map();
@@ -348,20 +423,28 @@ export function cellZones(boundary, zoneCount, { streetLines = [], barrierLines 
     if (!byZone.has(cells[i].zone)) byZone.set(cells[i].zone, []);
     byZone.get(cells[i].zone).push(i);
   }
+  // Corners live on a shared integer lattice, so one position per corner key
+  // moves every zone that uses it: snapping cannot open a gap or an overlap
+  // between neighbours as long as no two edges end up crossing.
+  const graph = { pos: new Map(), adj: new Map(), outer: new Set(), across: new Map() };
+  const traced = [...byZone.values()].map(list => ({ list, rings: traceRings(list, cells, index, R, graph) }));
+  let snap = { place: null, via: null, snapped: 0, undone: 0, dropped: 0, routed: 0 };
+  if (snapToStreets && snapSegs.length) snap = snapCorners(graph, snapSegs, SNAP_RADIUS_CELLS * R, R);
   const zones = [];
-  let multipart = 0;
-  for (const list of byZone.values()) {
-    const geometry = traceOutline(list, cells, index, R, toLngLat);
+  for (const { list, rings } of traced) {
+    const geometry = ringsToGeometry(rings, graph.pos, snap.place, snap.via, toLngLat);
+    if (!geometry) continue;
     let clipped = null;
     try { clipped = turf.intersect(turf.feature(geometry), boundary); } catch { clipped = null; }
     if (!clipped || turf.area(clipped) < 1) continue;
-    if (clipped.geometry.type === 'MultiPolygon') multipart++;
     clipped.properties = {
       effort: Math.round(list.reduce((s, i) => s + cells[i].effort, 0)),
       cells: list.length,
     };
     zones.push(clipped);
   }
+  const reattached = reattachFragments(zones);
+  const multipart = zones.filter(z => z.geometry.type === 'MultiPolygon').length;
 
   return {
     zones,
@@ -372,6 +455,13 @@ export function cellZones(boundary, zoneCount, { streetLines = [], barrierLines 
       cutLinks,
       mergedAcrossBarrier,
       multipart,
+      refineMoves,
+      corners: graph.pos.size,
+      snappedCorners: snap.snapped,
+      snapsUndone: snap.undone,
+      droppedCorners: snap.dropped,
+      routedEdges: snap.routed,
+      reattachedFragments: reattached,
     },
   };
 }
@@ -494,12 +584,17 @@ function repairContiguity(cells, nb, blocked) {
 }
 
 // Walk the hexagon edges that face a different zone (or nothing) and chain
-// them into rings. Edges run counter-clockwise around their own cell, so outer
-// rings come out counter-clockwise and holes clockwise.
-function traceOutline(list, cells, index, R, toLngLat) {
+// them into rings of corner keys. Edges run counter-clockwise around their own
+// cell, so outer rings come out counter-clockwise and holes clockwise. Every
+// corner and edge is also recorded in the shared `graph` (positions, which
+// corners are joined by a zone edge, which lie on the outer hull).
+function traceRings(list, cells, index, R, graph) {
   const zone = cells[list[0]].zone;
-  const next = new Map(); // start vertex key -> { to, x, y } (end vertex)
-  const pos = new Map();
+  const next = new Map(); // start corner key -> end corner key
+  const link = (a, b) => {
+    if (!graph.adj.has(a)) graph.adj.set(a, new Set());
+    graph.adj.get(a).add(b);
+  };
   for (const i of list) {
     const { q, r } = cells[i];
     const offs = q & 1 ? NEIGHBOR_ODD : NEIGHBOR_EVEN;
@@ -509,8 +604,19 @@ function traceOutline(list, cells, index, R, toLngLat) {
       if (j !== undefined && cells[j].zone === zone) continue;
       const a = VERTEX_OFFSETS[d], b = VERTEX_OFFSETS[(d + 1) % 6];
       const ka = `${3 * q + a[0]},${Y + a[1]}`, kb = `${3 * q + b[0]},${Y + b[1]}`;
-      pos.set(ka, [(3 * q + a[0]) * (R / 2), (Y + a[1]) * ((SQRT3 * R) / 2)]);
-      pos.set(kb, [(3 * q + b[0]) * (R / 2), (Y + b[1]) * ((SQRT3 * R) / 2)]);
+      graph.pos.set(ka, [(3 * q + a[0]) * (R / 2), (Y + a[1]) * ((SQRT3 * R) / 2)]);
+      graph.pos.set(kb, [(3 * q + b[0]) * (R / 2), (Y + b[1]) * ((SQRT3 * R) / 2)]);
+      link(ka, kb); link(kb, ka);
+      if (j !== undefined) { // the line a separating street has to cross
+        const line = [cells[i].x, cells[i].y, cells[j].x, cells[j].y];
+        for (const k of [ka, kb]) {
+          if (!graph.across.has(k)) graph.across.set(k, []);
+          graph.across.get(k).push(line);
+        }
+      }
+      // The hull must not move: it reaches past the boundary on purpose so
+      // the final clip leaves no uncovered sliver.
+      if (j === undefined) { graph.outer.add(ka); graph.outer.add(kb); }
       next.set(ka, kb);
     }
   }
@@ -520,28 +626,449 @@ function traceOutline(list, cells, index, R, toLngLat) {
     const ring = [];
     let k = start;
     do {
-      ring.push(pos.get(k));
+      ring.push(k);
       const to = next.get(k);
       next.delete(k);
       k = to;
     } while (k !== start && k !== undefined);
-    ring.push(ring[0]);
     rings.push(ring);
   }
-  const signedArea = ring => {
-    let s = 0;
-    for (let i = 0; i + 1 < ring.length; i++) s += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
-    return s / 2;
-  };
+  return rings;
+}
+
+function signedArea(ring) {
+  let s = 0;
+  for (let i = 0; i + 1 < ring.length; i++) s += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+  return s / 2;
+}
+
+// Rings of corner keys -> GeoJSON geometry. Outer/hole roles come from the
+// original hexagon positions; `place` (optional) supplies the snapped position
+// of a corner, or null for a corner that was dropped; `via` (optional) holds
+// the street points to pass through between two corners.
+function ringsToGeometry(rings, pos, place, via, toLngLat) {
   const outers = [], holes = [];
-  for (const ring of rings) (signedArea(ring) > 0 ? outers : holes).push(ring);
-  const polys = outers.map(o => [o]);
-  for (const h of holes) {
-    const owner = polys.find(p => inRing(h[0][0], h[0][1], p[0])) ?? polys[0];
-    owner?.push(h);
+  for (const keys of rings) {
+    const orig = keys.map(k => pos.get(k));
+    orig.push(orig[0]);
+    const pts = [];
+    const add = p => {
+      const last = pts[pts.length - 1];
+      if (!last || last[0] !== p[0] || last[1] !== p[1]) pts.push(p);
+    };
+    keys.forEach((k, i) => {
+      const p = place && place.has(k) ? place.get(k) : pos.get(k);
+      if (p) add(p);
+      if (!via || !via.size) return;
+      const kn = keys[(i + 1) % keys.length];
+      const between = via.get(k < kn ? `${k}|${kn}` : `${kn}|${k}`);
+      if (!between) return;
+      if (k < kn) for (const q of between) add(q);
+      else for (let m = between.length - 1; m >= 0; m--) add(between[m]);
+    });
+    if (pts.length > 1 && pts[0][0] === pts[pts.length - 1][0] && pts[0][1] === pts[pts.length - 1][1]) pts.pop();
+    if (pts.length < 3) continue;
+    pts.push(pts[0]);
+    (signedArea(orig) > 0 ? outers : holes).push({ orig, pts });
   }
-  const out = polys.map(p => p.map(ring => ring.map(toLngLat)));
+  if (!outers.length) return null;
+  const polys = outers.map(o => ({ orig: o.orig, rings: [o.pts] }));
+  for (const h of holes) {
+    const owner = polys.find(p => inRing(h.orig[0][0], h.orig[0][1], p.orig)) ?? polys[0];
+    owner.rings.push(h.pts);
+  }
+  const out = polys.map(p => p.rings.map(ring => ring.map(toLngLat)));
   return out.length === 1
     ? { type: 'Polygon', coordinates: out[0] }
     : { type: 'MultiPolygon', coordinates: out };
+}
+
+function closestOnSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  const x = ax + dx * t, y = ay + dy * t;
+  return [x, y, (px - x) ** 2 + (py - y) ** 2];
+}
+
+// True when two segments cross or pass within `gap` of each other.
+function segmentsTooClose(a, b, c, d, gap) {
+  if (segmentsCross(a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1])) return true;
+  const g2 = gap * gap;
+  return closestOnSegment(a[0], a[1], c[0], c[1], d[0], d[1])[2] < g2
+    || closestOnSegment(b[0], b[1], c[0], c[1], d[0], d[1])[2] < g2
+    || closestOnSegment(c[0], c[1], a[0], a[1], b[0], b[1])[2] < g2
+    || closestOnSegment(d[0], d[1], a[0], a[1], b[0], b[1])[2] < g2;
+}
+
+const orient = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+
+// Make zone borders follow streets. Two moves, both applied to the shared
+// border graph so neighbouring zones always change together:
+//   1. slide each corner onto the nearest street point (preferring a street
+//      that runs between the zones meeting there);
+//   2. where the two ends of a border edge sit on different street segments,
+//      replace the straight edge with the street path between them (around
+//      the corner, along the curve).
+// The zone edges form a planar graph. It stays a valid map of non-overlapping
+// zones as long as (a) no two edge pieces cross or touch other than at a
+// shared corner, and (b) the edges leaving each corner keep distinct
+// directions in their original rotational order. Anything that breaks a rule
+// is undone — street paths first, then the corner that moved farthest — until
+// the whole graph is clean.
+function snapCorners(graph, segs, reach, R) {
+  const { pos, adj, outer, across } = graph;
+  const place = new Map(); // corner key -> snapped [x, y], or null when dropped
+  const moved = new Map(); // corner key -> distance moved
+  const onSeg = new Map(); // corner key -> index of the segment it sits on
+  const via = new Map();   // "a|b" (a < b) -> street points between a and b
+  if (!segs.length) return { place, via, snapped: 0, undone: 0, dropped: 0, routed: 0 };
+
+  const G = Math.max(reach, 1);
+  const buckets = new Map();
+  segs.forEach((s, si) => {
+    const gx0 = Math.floor(Math.min(s[0], s[2]) / G), gx1 = Math.floor(Math.max(s[0], s[2]) / G);
+    const gy0 = Math.floor(Math.min(s[1], s[3]) / G), gy1 = Math.floor(Math.max(s[1], s[3]) / G);
+    for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
+      const key = `${gx},${gy}`;
+      let list = buckets.get(key);
+      if (!list) buckets.set(key, (list = []));
+      list.push(si);
+    }
+  });
+  const keys = [...pos.keys()].sort();
+  for (const k of keys) {
+    if (outer.has(k)) continue;
+    const [px, py] = pos.get(k);
+    const gx = Math.floor(px / G), gy = Math.floor(py / G);
+    // First choice: a street that actually runs between the two zones meeting
+    // at this corner. Otherwise the nearest street of any kind.
+    const lines = across.get(k) ?? [];
+    let best = null, bestD = reach * reach, bestS = -1;
+    let pref = null, prefD = reach * reach, prefS = -1;
+    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iy = gy - 1; iy <= gy + 1; iy++) {
+      const list = buckets.get(`${ix},${iy}`);
+      if (!list) continue;
+      for (const si of list) {
+        const s = segs[si];
+        const c = closestOnSegment(px, py, s[0], s[1], s[2], s[3]);
+        if (c[2] < bestD) { bestD = c[2]; best = c; bestS = si; }
+        if (c[2] < prefD && lines.some(l => segmentsCross(l[0], l[1], l[2], l[3], s[0], s[1], s[2], s[3]))) {
+          prefD = c[2]; pref = c; prefS = si;
+        }
+      }
+    }
+    if (pref) { best = pref; bestD = prefD; bestS = prefS; }
+    if (best) { place.set(k, [best[0], best[1]]); moved.set(k, Math.sqrt(bestD)); onSeg.set(k, bestS); }
+  }
+  const snapped = place.size;
+  const at = k => place.get(k) ?? pos.get(k);
+
+  // Street network: segments joined where they share an end point.
+  const nodeId = new Map();
+  const nodeXY = [], nodeAdj = [];
+  const nodeOf = (x, y) => {
+    const key = `${Math.round(x * 10)},${Math.round(y * 10)}`;
+    let id = nodeId.get(key);
+    if (id === undefined) { id = nodeXY.length; nodeId.set(key, id); nodeXY.push([x, y]); nodeAdj.push([]); }
+    return id;
+  };
+  const segNodes = segs.map(s => {
+    const a = nodeOf(s[0], s[1]), b = nodeOf(s[2], s[3]);
+    if (a !== b) {
+      const len = Math.hypot(s[2] - s[0], s[3] - s[1]);
+      nodeAdj[a].push([b, len]);
+      nodeAdj[b].push([a, len]);
+    }
+    return [a, b];
+  });
+  // Shortest street path between two snapped corners, or null when there is
+  // none short enough to be "the same border, on the street".
+  const route = (ka, kb) => {
+    const sa = onSeg.get(ka), sb = onSeg.get(kb);
+    if (sa === sb) return null; // already one straight piece of street
+    const pa = place.get(ka), pb = place.get(kb);
+    const limit = Math.min(2.2 * Math.hypot(pa[0] - pb[0], pa[1] - pb[1]) + 10, 4 * R);
+    const dist = new Map(), prev = new Map(), done = new Set();
+    for (const nd of segNodes[sa]) {
+      const d = Math.hypot(pa[0] - nodeXY[nd][0], pa[1] - nodeXY[nd][1]);
+      if (d < limit && d < (dist.get(nd) ?? Infinity)) { dist.set(nd, d); prev.set(nd, -1); }
+    }
+    const [t1, t2] = segNodes[sb];
+    let end = -1, endLen = limit;
+    for (;;) {
+      let cur = -1, cd = Infinity;
+      for (const [nd, d] of dist) if (!done.has(nd) && d < cd) { cd = d; cur = nd; }
+      if (cur < 0 || cd >= endLen) break;
+      done.add(cur);
+      if (cur === t1 || cur === t2) {
+        const total = cd + Math.hypot(pb[0] - nodeXY[cur][0], pb[1] - nodeXY[cur][1]);
+        if (total < endLen) { endLen = total; end = cur; }
+      }
+      for (const [to, len] of nodeAdj[cur]) {
+        const nd = cd + len;
+        if (nd < limit && nd < (dist.get(to) ?? Infinity)) { dist.set(to, nd); prev.set(to, cur); }
+      }
+    }
+    if (end < 0) return null;
+    const pts = [];
+    for (let c = end; c >= 0; c = prev.get(c)) pts.push(nodeXY[c]);
+    pts.reverse();
+    const clear = p => Math.hypot(p[0] - pa[0], p[1] - pa[1]) > SNAP_MIN_GAP_M
+      && Math.hypot(p[0] - pb[0], p[1] - pb[1]) > SNAP_MIN_GAP_M;
+    const out = pts.filter(clear);
+    return out.length ? out : null;
+  };
+
+  const edges = [];
+  for (const [a, set] of adj) for (const b of set) if (a < b) edges.push([a, b]);
+  const ekey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const edgeIndex = new Map(edges.map((e, i) => [`${e[0]}|${e[1]}`, i]));
+  for (const [a, b] of edges) {
+    if (!place.has(a) || !place.has(b)) continue;
+    const pts = route(a, b);
+    if (pts) via.set(`${a}|${b}`, pts);
+  }
+
+  const E = 2 * R;
+  const TWO_PI = 2 * Math.PI;
+  const MIN_ANGLE = 0.035; // ~2 degrees
+  let undone = 0;
+  let clean = false;
+  for (let pass = 0; pass < SNAP_MAX_PASSES && !clean; pass++) {
+    const undoCorner = new Set(), undoRoute = new Set();
+    const blame = (eis, ks) => {
+      let worstE = -1, longest = 0;
+      for (const ei of eis) {
+        const v = via.get(`${edges[ei][0]}|${edges[ei][1]}`);
+        if (v && v.length > longest) { longest = v.length; worstE = ei; }
+      }
+      if (worstE >= 0) { undoRoute.add(worstE); return; }
+      let worst = null, far = -1;
+      for (const k of ks) {
+        const m = place.has(k) ? moved.get(k) : -1;
+        if (m > far) { far = m; worst = k; }
+      }
+      if (worst !== null && far >= 0) undoCorner.add(worst);
+    };
+
+    // Every edge as its straight pieces: [edge, x1, y1, x2, y2, touchesA, touchesB]
+    const pieces = [];
+    edges.forEach(([a, b], ei) => {
+      if (!place.has(a) && !place.has(b)) { // untouched edge: one piece
+        const p = pos.get(a), q = pos.get(b);
+        pieces.push([ei, p[0], p[1], q[0], q[1], true, true]);
+        return;
+      }
+      const pts = [at(a), ...(via.get(`${a}|${b}`) ?? []), at(b)];
+      for (let i = 0; i + 1 < pts.length; i++) {
+        pieces.push([ei, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], i === 0, i + 2 === pts.length]);
+      }
+    });
+    const grid = new Map();
+    pieces.forEach((p, pi) => {
+      const gx0 = Math.floor(Math.min(p[1], p[3]) / E), gx1 = Math.floor(Math.max(p[1], p[3]) / E);
+      const gy0 = Math.floor(Math.min(p[2], p[4]) / E), gy1 = Math.floor(Math.max(p[2], p[4]) / E);
+      for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
+        const key = `${gx},${gy}`;
+        let list = grid.get(key);
+        if (!list) grid.set(key, (list = []));
+        list.push(pi);
+      }
+    });
+    for (const list of grid.values()) {
+      for (let i = 0; i < list.length; i++) {
+        const P = pieces[list[i]];
+        const [a, b] = edges[P[0]];
+        const touchedP = place.has(a) || place.has(b);
+        for (let j = i + 1; j < list.length; j++) {
+          const Q = pieces[list[j]];
+          if (P[0] === Q[0]) continue;
+          const [c, d] = edges[Q[0]];
+          if (!touchedP && !place.has(c) && !place.has(d)) continue;
+          const shared = (a === c || a === d) ? a : (b === c || b === d) ? b : null;
+          if (shared !== null) {
+            const pAtShared = shared === a ? P[5] : P[6];
+            const qAtShared = shared === c ? Q[5] : Q[6];
+            if (pAtShared && qAtShared) continue; // they meet at the corner: angle test below
+          }
+          if (segmentsTooClose([P[1], P[2]], [P[3], P[4]], [Q[1], Q[2]], [Q[3], Q[4]], SNAP_MIN_GAP_M)) {
+            blame([P[0], Q[0]], [a, b, c, d]);
+          }
+        }
+      }
+    }
+    for (const [k, set] of adj) {
+      const nbrs = [...set];
+      if (!place.has(k) && !nbrs.some(nk => place.has(nk))) continue;
+      const pk = at(k);
+      // First point each edge heads for on leaving this corner.
+      const hops = nbrs.map(nk => {
+        const v = via.get(ekey(k, nk));
+        if (!v) return at(nk);
+        return k < nk ? v[0] : v[v.length - 1];
+      });
+      const angles = hops.map(h => Math.atan2(h[1] - pk[1], h[0] - pk[0]));
+      let bad = hops.some(h => Math.hypot(h[0] - pk[0], h[1] - pk[1]) < SNAP_MIN_GAP_M);
+      for (let i = 0; i < angles.length && !bad; i++) {
+        for (let j = i + 1; j < angles.length; j++) {
+          const diff = Math.abs(((angles[i] - angles[j] + 3 * Math.PI) % TWO_PI) - Math.PI);
+          if (diff < MIN_ANGLE) { bad = true; break; }
+        }
+      }
+      if (!bad && nbrs.length === 3) {
+        const p0 = pos.get(k);
+        const orig = nbrs.map(nk => Math.atan2(pos.get(nk)[1] - p0[1], pos.get(nk)[0] - p0[0]));
+        const turn = a => ((a[1] - a[0] + TWO_PI) % TWO_PI) < ((a[2] - a[0] + TWO_PI) % TWO_PI);
+        if (turn(orig) !== turn(angles)) bad = true;
+      }
+      if (bad) blame(nbrs.map(nk => edgeIndex.get(ekey(k, nk))), [k, ...nbrs]);
+    }
+    if (!undoCorner.size && !undoRoute.size) { clean = true; break; }
+    for (const ei of undoRoute) via.delete(`${edges[ei][0]}|${edges[ei][1]}`);
+    for (const k of undoCorner) {
+      place.delete(k);
+      onSeg.delete(k);
+      for (const nk of adj.get(k)) via.delete(ekey(k, nk));
+      undone++;
+    }
+  }
+  if (!clean) { // could not settle: keep the plain hexagon outline
+    undone += place.size;
+    place.clear();
+    via.clear();
+    return { place, via, snapped, undone, dropped: 0, routed: 0 };
+  }
+
+  // Drop corners that sit on the straight line between their two neighbours
+  // (never two in a row, so the outline cannot drift).
+  let dropped = 0;
+  for (const k of keys) {
+    const set = adj.get(k);
+    if (outer.has(k) || !set || set.size !== 2) continue;
+    const [n1, n2] = [...set];
+    if (place.get(n1) === null || place.get(n2) === null) continue;
+    if (via.has(ekey(k, n1)) || via.has(ekey(k, n2))) continue;
+    const p = at(k), a = at(n1), b = at(n2);
+    if (closestOnSegment(p[0], p[1], a[0], a[1], b[0], b[1])[2] < SNAP_COLLINEAR_M ** 2) {
+      place.set(k, null);
+      dropped++;
+    }
+  }
+  return { place, via, snapped, undone, dropped, routed: via.size };
+}
+
+// Shift zone borders onto streets: a border cell changes zone when that
+// replaces "no street between us" border links with "street between us" ones,
+// provided both zones stay near their effort target and the losing zone stays
+// in one piece. Deterministic; returns the number of cells moved.
+function refineBordersToStreets(cells, nb, blocked, streetLink, zoneTarget) {
+  const n = cells.length;
+  const effort = new Float64Array(zoneTarget.length);
+  const size = new Int32Array(zoneTarget.length);
+  for (const c of cells) { effort[c.zone] += c.effort; size[c.zone]++; }
+  const lo = 1 - REFINE_EFFORT_BAND, hi = 1 + REFINE_EFFORT_BAND;
+  const linkCost = (i, d) => (streetLink[i * 6 + d] || blocked[i * 6 + d] ? STREET_BORDER_COST : 1);
+  let moves = 0;
+  for (let pass = 0; pass < REFINE_PASSES; pass++) {
+    let changed = 0;
+    for (let i = 0; i < n; i++) {
+      const A = cells[i].zone;
+      if (size[A] <= 1) continue;
+      // Candidate zones: neighbours reachable without crossing a barrier.
+      let own = 0, hemmed = false;
+      const cand = [];
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0) continue;
+        if (blocked[i * 6 + d]) { hemmed = true; continue; }
+        const z = cells[j].zone;
+        if (z === A) own++;
+        else if (!cand.includes(z)) cand.push(z);
+      }
+      // Cells against a barrier stay put (the simple one-piece test below
+      // assumes ring neighbours can reach each other).
+      if (!cand.length || hemmed || own === 0) continue;
+      // Removing the cell keeps zone A in one piece when its A-neighbours form
+      // a single unbroken run around it.
+      let runs = 0;
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d], jPrev = nb[i * 6 + ((d + 5) % 6)];
+        const isA = j >= 0 && cells[j].zone === A;
+        const prevA = jPrev >= 0 && cells[jPrev].zone === A;
+        if (isA && !prevA) runs++;
+      }
+      if (runs !== 1) continue;
+      const e = cells[i].effort;
+      let bestZ = -1, bestGain = 1e-9;
+      for (const Bz of cand) {
+        let gain = 0;
+        for (let d = 0; d < 6; d++) {
+          const j = nb[i * 6 + d];
+          if (j < 0) continue;
+          const z = cells[j].zone;
+          const cost = linkCost(i, d);
+          if (z !== A) gain += cost; // border before the move
+          if (z !== Bz) gain -= cost; // border after the move
+        }
+        if (gain <= bestGain) continue;
+        const aAfter = (effort[A] - e) / zoneTarget[A], bAfter = (effort[Bz] + e) / zoneTarget[Bz];
+        const aOk = aAfter >= lo || effort[A] / zoneTarget[A] > hi;
+        const bOk = bAfter <= hi || effort[Bz] / zoneTarget[Bz] < lo;
+        if (!aOk || !bOk) continue;
+        bestGain = gain; bestZ = Bz;
+      }
+      if (bestZ < 0) continue;
+      cells[i].zone = bestZ;
+      effort[A] -= e; effort[bestZ] += e;
+      size[A]--; size[bestZ]++;
+      changed++;
+    }
+    moves += changed;
+    if (!changed) break;
+  }
+  return moves;
+}
+
+// A border that follows a street can weave across the search boundary, so the
+// final clip may cut a small pocket off a zone. Hand every such pocket to the
+// neighbouring zone it shares the most edge with, keeping each zone one piece.
+function reattachFragments(zones) {
+  const perimeter = f => turf.length(turf.polygonToLine(f), { units: 'meters' });
+  let moved = 0;
+  for (let zi = 0; zi < zones.length; zi++) {
+    const z = zones[zi];
+    if (z.geometry.type !== 'MultiPolygon') continue;
+    const parts = z.geometry.coordinates
+      .map(c => turf.polygon(c))
+      .sort((a, b) => turf.area(b) - turf.area(a));
+    const keep = [parts[0]];
+    for (const part of parts.slice(1)) {
+      const box = turf.bbox(part);
+      const partPerimeter = perimeter(part);
+      let best = -1, bestShared = 1, bestUnion = null; // need 1 m+ of shared edge
+      for (let oi = 0; oi < zones.length; oi++) {
+        if (oi === zi) continue;
+        const o = zones[oi];
+        const ob = turf.bbox(o);
+        if (ob[0] > box[2] || box[0] > ob[2] || ob[1] > box[3] || box[1] > ob[3]) continue;
+        let u = null;
+        try { u = turf.union(o, part); } catch { u = null; }
+        if (!u || u.geometry.type !== o.geometry.type) continue; // only touching at a point
+        const shared = (perimeter(o) + partPerimeter - perimeter(u)) / 2;
+        if (shared > bestShared) { bestShared = shared; best = oi; bestUnion = u; }
+      }
+      if (best < 0) { keep.push(part); continue; }
+      zones[best] = { ...zones[best], geometry: bestUnion.geometry };
+      moved++;
+    }
+    zones[zi] = {
+      ...z,
+      geometry: keep.length === 1
+        ? keep[0].geometry
+        : { type: 'MultiPolygon', coordinates: keep.map(k => k.geometry.coordinates) },
+    };
+  }
+  return moved;
 }

@@ -11,7 +11,13 @@ import { fileURLToPath } from 'node:url';
 import * as turf from '@turf/turf';
 import { cellZones } from '../src/zones/cellZones.js';
 import { gridZones } from '../src/zones/grid.js';
-import { orderZonesForNumbering } from '../src/zones/subdivider.js';
+// Lab-only numbering (north to south, then west to east). The app's own
+// orderZonesForNumbering lives in subdivider.js, which plain Node cannot load
+// (extensionless imports).
+const orderZonesForNumbering = zones => zones
+  .map(z => ({ z, c: turf.centroid(z).geometry.coordinates }))
+  .sort((p, q) => (Math.round(q.c[1] / 0.004) - Math.round(p.c[1] / 0.004)) || (p.c[0] - q.c[0]))
+  .map(o => o.z);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : null; };
@@ -91,10 +97,66 @@ function metersInside(zone, pts) {
   return total;
 }
 
+// Distance (metres) from a lng/lat point to the nearest of `lines`, via a
+// bucketed segment index in a local flat projection.
+function nearestLineIndex(lines, boundary) {
+  const [w, s, e, n] = turf.bbox(boundary);
+  const lng0 = (w + e) / 2, lat0 = (s + n) / 2;
+  const kx = 111320 * Math.cos((lat0 * Math.PI) / 180), ky = 110574;
+  const xy = ([lng, lat]) => [(lng - lng0) * kx, (lat - lat0) * ky];
+  const G = 40;
+  const buckets = new Map();
+  for (const line of lines) {
+    const c = line.geometry.coordinates.map(xy);
+    for (let i = 0; i + 1 < c.length; i++) {
+      const seg = [c[i][0], c[i][1], c[i + 1][0], c[i + 1][1]];
+      const gx0 = Math.floor(Math.min(seg[0], seg[2]) / G), gx1 = Math.floor(Math.max(seg[0], seg[2]) / G);
+      const gy0 = Math.floor(Math.min(seg[1], seg[3]) / G), gy1 = Math.floor(Math.max(seg[1], seg[3]) / G);
+      if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 4000) continue;
+      for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
+        const key = `${gx},${gy}`;
+        let list = buckets.get(key);
+        if (!list) buckets.set(key, (list = []));
+        list.push(seg);
+      }
+    }
+  }
+  return (pt) => { // capped at G metres
+    const [px, py] = xy(pt);
+    const gx = Math.floor(px / G), gy = Math.floor(py / G);
+    let best = G * G;
+    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iy = gy - 1; iy <= gy + 1; iy++) {
+      for (const [ax, ay, bx, by] of buckets.get(`${ix},${iy}`) ?? []) {
+        const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const d = (px - ax - dx * t) ** 2 + (py - ay - dy * t) ** 2;
+        if (d < best) best = d;
+      }
+    }
+    return Math.sqrt(best);
+  };
+}
+
+// Share of zone-to-zone edge length that lies on a street or barrier line
+// (within 6 m). Edge along the search boundary itself is not counted.
+function edgeOnStreetPct(zones, boundary, distToLine) {
+  const distToBoundary = nearestLineIndex(turf.flatten(turf.polygonToLine(boundary)).features, boundary);
+  let on = 0, total = 0;
+  for (const z of zones) {
+    for (const pt of samplePoints(turf.flatten(turf.polygonToLine(z)).features, 10)) {
+      if (distToBoundary(pt) < 8) continue;
+      total += pt[2];
+      if (distToLine(pt) <= 6) on += pt[2];
+    }
+  }
+  return total ? +(100 * on / total).toFixed(1) : 0;
+}
+
 const median = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
 const iq = poly => { const p = turf.length(turf.polygonToLine(poly), { units: 'meters' }); return p ? (4 * Math.PI * turf.area(poly)) / (p * p) : 0; };
 
-function measure(zones, boundary, streetPts, barrierPts) {
+function measure(zones, boundary, streetPts, barrierPts, distToLine) {
   const area = turf.area(boundary);
   const covered = zones.reduce((s, z) => s + turf.area(z), 0);
   let overlap = 0;
@@ -138,6 +200,7 @@ function measure(zones, boundary, streetPts, barrierPts) {
     iqMedian: +median(iqs).toFixed(3),
     iqBelow045: iqs.filter(v => v < 0.45).length,
     straddlingBarrier: straddling,
+    edgeOnStreetPct: edgeOnStreetPct(zones, boundary, distToLine),
   };
 }
 
@@ -155,13 +218,19 @@ for (const c of CASES) {
   const grid = orderZonesForNumbering(gridZones(boundary, c.count));
   const gridMs = Date.now() - t;
   t = Date.now();
+  const hex = cellZones(boundary, c.count, { streetLines, barrierLines, snapToStreets: false });
+  const hexMs = Date.now() - t;
+  const hexOrdered = orderZonesForNumbering(hex.zones);
+  t = Date.now();
   const cell = cellZones(boundary, c.count, { streetLines, barrierLines });
   const cellMs = Date.now() - t;
   const cellOrdered = orderZonesForNumbering(cell.zones);
+  const distToLine = nearestLineIndex([...streetLines, ...barrierLines], boundary);
 
   const rows = {
-    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts) },
-    'cells (prototype)': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts) },
+    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts, distToLine) },
+    'cells, hexagon edges': { ms: hexMs, ...measure(hexOrdered, boundary, streetPts, barrierPts, distToLine) },
+    'cells, street edges': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts, distToLine) },
   };
   console.table(rows);
   console.log('    cell stats:', JSON.stringify(cell.stats));
@@ -169,7 +238,7 @@ for (const c of CASES) {
   const pack = zones => zones.map((z, i) => ({ type: 'Feature', geometry: z.geometry, properties: { number: i + 1 } }));
   const clipBox = turf.bboxPolygon(turf.bbox(turf.buffer(boundary, 0.4, { units: 'kilometers' })));
   const nearBarriers = barrierLines.filter(l => turf.booleanIntersects(l, clipBox)).map(l => l.geometry);
-  view.push({ name: c.name, count: c.count, boundary: boundary.geometry, barriers: nearBarriers, grid: pack(grid), cells: pack(cellOrdered), rows, stats: cell.stats });
+  view.push({ name: c.name, count: c.count, boundary: boundary.geometry, barriers: nearBarriers, grid: pack(grid), hex: pack(hexOrdered), cells: pack(cellOrdered), rows, stats: cell.stats });
 }
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><title>Zone Lab</title>
@@ -187,7 +256,7 @@ html,body{margin:0;height:100%;font:14px system-ui,sans-serif}
 </style></head><body>
 <div id="bar"><b>Zone Lab</b> — test data only, not the live app
 <select id="case"></select>
-<button id="m-cells" class="on">Cells (prototype)</button><button id="m-grid">Grid (live today)</button>
+<button id="m-cells" class="on">Street edges (new)</button><button id="m-hex">Hexagon edges (before)</button><button id="m-grid">Grid (live today)</button>
 <span>red = freeway / river</span></div>
 <div id="map"></div><div id="stats"></div>
 <script>
@@ -206,10 +275,11 @@ function draw(fit){
   const keys=Object.keys(Object.values(d.rows)[0]);
   document.getElementById('stats').innerHTML='<table><tr><th></th>'+keys.map(k=>'<th>'+k+'</th>').join('')+'</tr>'+
     Object.entries(d.rows).map(([n,r])=>'<tr><td>'+n+'</td>'+keys.map(k=>'<td>'+r[k]+'</td>').join('')+'</tr>').join('')+'</table>';
-  document.getElementById('m-cells').className=method==='cells'?'on':'';document.getElementById('m-grid').className=method==='grid'?'on':'';
+  document.getElementById('m-cells').className=method==='cells'?'on':'';document.getElementById('m-grid').className=method==='grid'?'on':'';document.getElementById('m-hex').className=method==='hex'?'on':'';
 }
 sel.onchange=()=>{ci=+sel.value;draw(true)};
 document.getElementById('m-cells').onclick=()=>{method='cells';draw(false)};
+document.getElementById('m-hex').onclick=()=>{method='hex';draw(false)};
 document.getElementById('m-grid').onclick=()=>{method='grid';draw(false)};
 draw(true);setTimeout(()=>{map.invalidateSize();draw(true)},300);
 </script></body></html>`;

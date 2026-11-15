@@ -285,7 +285,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
       const notices = [];
       const alloc = allocateZoneCounts(remaining, targets.map(t => turf.area(t.feature)));
       const all = []; // { poly, boundaryId } across every target boundary
-      if (ZONE_TEST && zoneMethod === 'cells') {
+      if (ZONE_TEST && zoneMethod !== 'grid') {
         // Prototype: street-effort-balanced zones that respect freeways/rivers.
         const info = [];
         for (let i = 0; i < targets.length; i++) {
@@ -296,7 +296,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           setGeneratingStatus('Building zones…');
           await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
           const started = performance.now();
-          const { zones: made, stats } = cellZones(t.feature, alloc[i], inputs);
+          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells' });
           for (const z of made) {
             // A zone in several pieces is saved as one zone per piece, so
             // every stored zone stays a plain Polygon like the grid's.
@@ -309,7 +309,9 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           const spread = efforts.length ? Math.max(...efforts) / Math.min(...efforts) : 0;
           info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
             + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
-            + `${stats.compartments} compartments, ${Math.round(performance.now() - started)} ms`
+            + `${stats.compartments} compartments, `
+            + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
+            + `${Math.round(performance.now() - started)} ms`
             + (inputs.fromOverpass ? `, ${inputs.fromOverpass}/${inputs.tiles} tiles from live Overpass` : ''));
           console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
         }
@@ -492,7 +494,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
                 value={zoneMethod} onChange={e => setZoneMethod(e.target.value)}
                 title="Test version only: which zone generator to use"
                 style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
-                <option value="cells">New: street-aware (test)</option>
+                <option value="cells">New: edges follow streets (test)</option>
+                <option value="cells-hex">New: hexagon edges (test)</option>
                 <option value="grid">Current: plain grid (live)</option>
               </select>
             )}
