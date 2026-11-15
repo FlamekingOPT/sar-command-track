@@ -702,8 +702,6 @@ function segmentsTooClose(a, b, c, d, gap) {
     || closestOnSegment(d[0], d[1], a[0], a[1], b[0], b[1])[2] < g2;
 }
 
-const orient = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-
 // Make zone borders follow streets. Two moves, both applied to the shared
 // border graph so neighbouring zones always change together:
 //   1. slide each corner onto the nearest street point (preferring a street
