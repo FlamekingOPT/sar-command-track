@@ -51,6 +51,13 @@ const STREET_BORDER_COST = 0.15;
 // (unless it moves the zone back toward the band).
 const REFINE_EFFORT_BAND = 0.08;
 const REFINE_PASSES = 12;
+// Moving borders onto streets shifts work between zones. The generator
+// measures each finished zone, hands a strip of cells from a heavy zone to a
+// lighter neighbour, and redraws — keeping the most even result.
+const BALANCE_ROUNDS = 24;
+const BALANCE_STALL = 6;          // rounds without improvement before stopping
+const BALANCE_GOOD_ENOUGH = 1.1;  // max ÷ min effort at which it stops early
+const BALANCE_MIN_GAP = 0.06;     // neighbours closer than this share of a fair load are left alone
 
 const SQRT3 = Math.sqrt(3);
 // Edge i runs from vertex i to vertex i+1 (vertices at 0°, 60°, …); the
@@ -221,6 +228,7 @@ export function cellZones(boundary, zoneCount, {
   // ---- 2. effort ---------------------------------------------------------
   for (const c of cells) c.effort = OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7);
   const step = Math.max(5, R / 3);
+  const samples = []; // x, y, metres, cell index — one per short piece of street
   for (const line of streetLines) {
     for (const coords of lineCoords(line)) {
       for (let i = 0; i + 1 < coords.length; i++) {
@@ -235,7 +243,7 @@ export function cellZones(boundary, zoneCount, {
           if (!inPolygons(x, y, polys)) continue;
           const [q, r] = cellAt(x, y);
           const ci = index.get(`${q},${r}`);
-          if (ci !== undefined) cells[ci].effort += len / parts;
+          if (ci !== undefined) { cells[ci].effort += len / parts; samples.push(x, y, len / parts, ci); }
         }
       }
     }
@@ -405,8 +413,9 @@ export function cellZones(boundary, zoneCount, {
   const zoneTarget = []; // fair effort share of each zone within its compartment
   compList.forEach((list, ci) => {
     const k = Math.min(alloc[ci], list.length);
-    for (let z = 0; z < k; z++) zoneTarget.push(compEffort[ci] / k);
-    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, compEffort[ci], cellArea);
+    const targets = new Array(k).fill(compEffort[ci] / k);
+    zoneTarget.push(...targets);
+    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea);
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
@@ -416,34 +425,164 @@ export function cellZones(boundary, zoneCount, {
     refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, zoneTarget);
     if (refineMoves) repairContiguity(cells, nb, blocked);
   }
+  const openGround = cells.map(c => OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7));
 
   // ---- 6. outlines ---------------------------------------------------------
-  const byZone = new Map();
-  for (let i = 0; i < n; i++) {
-    if (!byZone.has(cells[i].zone)) byZone.set(cells[i].zone, []);
-    byZone.get(cells[i].zone).push(i);
-  }
-  // Corners live on a shared integer lattice, so one position per corner key
-  // moves every zone that uses it: snapping cannot open a gap or an overlap
-  // between neighbours as long as no two edges end up crossing.
-  const graph = { pos: new Map(), adj: new Map(), outer: new Set(), across: new Map() };
-  const traced = [...byZone.values()].map(list => ({ list, rings: traceRings(list, cells, index, R, graph) }));
-  let snap = { place: null, via: null, snapped: 0, undone: 0, dropped: 0, routed: 0 };
-  if (snapToStreets && snapSegs.length) snap = snapCorners(graph, snapSegs, SNAP_RADIUS_CELLS * R, R);
-  const zones = [];
-  for (const { list, rings } of traced) {
-    const geometry = ringsToGeometry(rings, graph.pos, snap.place, snap.via, toLngLat);
-    if (!geometry) continue;
-    let clipped = null;
-    try { clipped = turf.intersect(turf.feature(geometry), boundary); } catch { clipped = null; }
-    if (!clipped || turf.area(clipped) < 1) continue;
-    clipped.properties = {
-      effort: Math.round(list.reduce((s, i) => s + cells[i].effort, 0)),
-      cells: list.length,
+  const outline = () => {
+    const byZone = new Map();
+    for (let i = 0; i < n; i++) {
+      if (!byZone.has(cells[i].zone)) byZone.set(cells[i].zone, []);
+      byZone.get(cells[i].zone).push(i);
+    }
+    // Corners live on a shared integer lattice, so one position per corner key
+    // moves every zone that uses it: snapping cannot open a gap or an overlap
+    // between neighbours as long as no two edges end up crossing.
+    const graph = { pos: new Map(), adj: new Map(), outer: new Set(), across: new Map() };
+    const traced = [...byZone.entries()].map(([id, list]) => ({ id, list, rings: traceRings(list, cells, index, R, graph) }));
+    let snap = { place: null, via: null, snapped: 0, undone: 0, dropped: 0, routed: 0 };
+    if (snapToStreets && snapSegs.length) snap = snapCorners(graph, snapSegs, SNAP_RADIUS_CELLS * R, R);
+    const zones = [], ids = [];
+    for (const { id, list, rings } of traced) {
+      const geometry = ringsToGeometry(rings, graph.pos, snap.place, snap.via, toLngLat);
+      if (!geometry) continue;
+      let clipped = null;
+      try { clipped = turf.intersect(turf.feature(geometry), boundary); } catch { clipped = null; }
+      if (!clipped || turf.area(clipped) < 1) continue;
+      clipped.properties = { effort: 0, cells: list.length };
+      zones.push(clipped);
+      ids.push(id);
+    }
+    const reattached = reattachFragments(zones);
+    const run = {
+      zones, ids,
+      cellZone: Int32Array.from(cells, c => c.zone),
+      stats: {
+        corners: graph.pos.size,
+        snappedCorners: snap.snapped,
+        snapsUndone: snap.undone,
+        droppedCorners: snap.dropped,
+        routedEdges: snap.routed,
+        reattachedFragments: reattached,
+      },
     };
-    zones.push(clipped);
+    run.effort = measure(run);
+    return run;
+  };
+
+  // Effort inside each finished zone outline: street metres plus the open-
+  // ground allowance of the cells whose centre it holds.
+  const measure = run => {
+    const shapes = run.zones.map(z => {
+      const p = polygonsOf(z).map(rings => rings.map(ring => ring.map(toXY)));
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const rings of p) for (const [x, y] of rings[0]) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+      return { p, x0, y0, x1, y1 };
+    });
+    const slot = new Map(run.ids.map((id, zi) => [id, zi]));
+    const holds = (zi, x, y) => {
+      const sh = shapes[zi];
+      return x >= sh.x0 && x <= sh.x1 && y >= sh.y0 && y <= sh.y1 && inPolygons(x, y, sh.p);
+    };
+    const find = (x, y, ci) => {
+      const home = slot.get(run.cellZone[ci]);
+      if (home !== undefined && holds(home, x, y)) return home;
+      for (let zi = 0; zi < shapes.length; zi++) if (zi !== home && holds(zi, x, y)) return zi;
+      return home ?? -1;
+    };
+    const effort = new Float64Array(run.zones.length);
+    for (let t = 0; t < samples.length; t += 4) {
+      const zi = find(samples[t], samples[t + 1], samples[t + 3]);
+      if (zi >= 0) effort[zi] += samples[t + 2];
+    }
+    for (let i = 0; i < n; i++) {
+      const zi = find(cells[i].x, cells[i].y, i);
+      if (zi >= 0) effort[zi] += openGround[i];
+    }
+    return effort;
+  };
+  const spreadOf = effort => {
+    let lo = Infinity, hi = 0;
+    for (const e of effort) { if (e < lo) lo = e; if (e > hi) hi = e; }
+    return lo > 0 ? hi / lo : Infinity;
+  };
+  const unevenness = effort => {
+    const mean = effort.reduce((t, e) => t + e, 0) / effort.length;
+    return effort.reduce((t, e) => t + (e - mean) ** 2, 0);
+  };
+
+  // ---- 7. even out the workload --------------------------------------------
+  let best = outline();
+  let balanceRounds = 0;
+  if (snapToStreets && snapSegs.length && best.zones.length > 1) {
+    let cur = best;
+    let stall = 0;
+    const tabu = new Set();
+    while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && spreadOf(best.effort) > BALANCE_GOOD_ENOUGH) {
+      const effortOf = new Map(cur.ids.map((id, zi) => [id, cur.effort[zi]]));
+      const fair = cur.effort.reduce((t, e) => t + e, 0) / cur.effort.length;
+      const size = new Map();
+      for (const c of cells) size.set(c.zone, (size.get(c.zone) ?? 0) + 1);
+      // Cells of a heavier zone that touch a lighter one, per pair of zones.
+      const pairs = new Map();
+      for (let i = 0; i < n; i++) {
+        const A = cells[i].zone;
+        const eA = effortOf.get(A);
+        if (eA === undefined) continue;
+        const seen = [];
+        for (let d = 0; d < 6; d++) {
+          const j = nb[i * 6 + d];
+          if (j < 0 || blocked[i * 6 + d]) continue;
+          const Bz = cells[j].zone;
+          if (Bz === A || seen.includes(Bz)) continue;
+          const eB = effortOf.get(Bz);
+          if (eB === undefined || eA - eB < BALANCE_MIN_GAP * fair) continue;
+          seen.push(Bz);
+          const key = `${A}|${Bz}`;
+          if (tabu.has(key)) continue;
+          if (!pairs.has(key)) pairs.set(key, { A, B: Bz, gap: eA - eB, list: [] });
+          pairs.get(key).list.push(i);
+        }
+      }
+      const order = [...pairs.values()].sort((p, q) => q.gap - p.gap || p.A - q.A || p.B - q.B);
+      const busy = new Set();
+      const tried = [];
+      let movedCells = 0;
+      for (const p of order) {
+        if (busy.has(p.A) || busy.has(p.B)) continue;
+        let budget = p.gap / 2, taken = 0;
+        for (const i of p.list) {
+          if (size.get(p.A) - taken <= 3) break;
+          if (cells[i].effort > budget) continue;
+          budget -= cells[i].effort;
+          cells[i].zone = p.B;
+          taken++;
+        }
+        if (!taken) continue;
+        movedCells += taken;
+        busy.add(p.A); busy.add(p.B);
+        tried.push(`${p.A}|${p.B}`);
+      }
+      if (!movedCells) break;
+      repairContiguity(cells, nb, blocked);
+      const next = outline();
+      balanceRounds++;
+      const worse = next.zones.length < cur.zones.length || unevenness(next.effort) > unevenness(cur.effort) * 1.0001;
+      if (worse) {
+        for (let i = 0; i < n; i++) cells[i].zone = cur.cellZone[i];
+        for (const key of tried) tabu.add(key);
+        stall++;
+        continue;
+      }
+      cur = next;
+      if (cur.zones.length >= best.zones.length && unevenness(cur.effort) < unevenness(best.effort) * 0.9999) { best = cur; stall = 0; }
+      else stall++;
+    }
   }
-  const reattached = reattachFragments(zones);
+  const zones = best.zones;
+  zones.forEach((z, zi) => { z.properties.effort = Math.round(best.effort[zi]); });
   const multipart = zones.filter(z => z.geometry.type === 'MultiPolygon').length;
 
   return {
@@ -456,12 +595,9 @@ export function cellZones(boundary, zoneCount, {
       mergedAcrossBarrier,
       multipart,
       refineMoves,
-      corners: graph.pos.size,
-      snappedCorners: snap.snapped,
-      snapsUndone: snap.undone,
-      droppedCorners: snap.dropped,
-      routedEdges: snap.routed,
-      reattachedFragments: reattached,
+      ...best.stats,
+      balanceRounds,
+      effortSpread: Math.round(spreadOf(best.effort) * 100) / 100,
     },
   };
 }
@@ -470,10 +606,9 @@ export function cellZones(boundary, zoneCount, {
 // minimising dist² − λ. λ rises for clusters under their effort target and
 // falls for those over, so clusters end up effort-balanced while staying
 // near-convex. Deterministic — farthest-point seeding, no Math.random.
-function clusterBalanced(list, cells, k, effortSum, cellArea) {
+function clusterBalanced(list, cells, k, targets, cellArea) {
   const m = list.length;
   const xs = list.map(i => cells[i].x), ys = list.map(i => cells[i].y), es = list.map(i => cells[i].effort);
-  const target = effortSum / k;
   const scale = (m * cellArea) / k / Math.PI; // mean cluster radius²
 
   let mx = 0, my = 0;
@@ -514,7 +649,7 @@ function clusterBalanced(list, cells, k, effortSum, cellArea) {
       load[bc] += es[i]; sx[bc] += xs[i]; sy[bc] += ys[i]; cnt[bc]++;
     }
     let score = 0;
-    for (let c = 0; c < k; c++) score = Math.max(score, Math.abs(load[c] - target) / target);
+    for (let c = 0; c < k; c++) score = Math.max(score, Math.abs(load[c] - targets[c]) / targets[c]);
     // Favour later (more geometrically settled) iterations on near-ties.
     if (score < bestScore - 1e-9 || (it > KMEANS_ITERATIONS / 2 && score <= bestScore * 1.05)) {
       bestScore = Math.min(score, bestScore);
@@ -522,7 +657,7 @@ function clusterBalanced(list, cells, k, effortSum, cellArea) {
     }
     for (let c = 0; c < k; c++) {
       if (cnt[c]) { cx[c] = sx[c] / cnt[c]; cy[c] = sy[c] / cnt[c]; }
-      lambda[c] += eta * scale * Math.max(-1, Math.min(1, (target - load[c]) / target));
+      lambda[c] += eta * scale * Math.max(-1, Math.min(1, (targets[c] - load[c]) / targets[c]));
     }
     eta = Math.max(0.05, eta * 0.97);
   }
