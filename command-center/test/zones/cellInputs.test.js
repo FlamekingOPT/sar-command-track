@@ -51,4 +51,29 @@ describe('fetchCellInputs', () => {
     const inputs = await fetchCellInputs(turf.bboxPolygon([-118.42, 34.04, -118.398, 34.058]));
     expect(inputs.fromOverpass).toBe(inputs.tiles);
   });
+
+  it('takes the first street-data server that answers and asks only for the needed area', async () => {
+    const bodies = [];
+    vi.stubGlobal('fetch', async (url, opts) => {
+      if (String(url).startsWith('/street-tiles')) return { ok: false, headers: { get: () => '' } };
+      bodies.push(decodeURIComponent(opts.body));
+      if (!String(url).includes('mail.ru')) throw new Error('down');
+      return { ok: true, headers: { get: () => 'application/json' }, json: async () => ({ elements }) };
+    });
+    // A different box per test: answers are remembered per query.
+    const inputs = await fetchCellInputs(turf.bboxPolygon([-118.32, 34.04, -118.298, 34.058]));
+    expect(inputs.streetLines).toHaveLength(1);
+    const box = bodies[0].match(/\(([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+)\)/).slice(1).map(Number);
+    expect(box[2] - box[0]).toBeLessThan(0.05); // less than a whole 0.05° tile
+    expect(bodies[0]).not.toMatch(/leisure|landuse/);
+  });
+
+  it('reports a clear error when no server answers', async () => {
+    vi.stubGlobal('fetch', async url => {
+      if (String(url).startsWith('/street-tiles')) return { ok: false, headers: { get: () => '' } };
+      return { ok: false, status: 504, headers: { get: () => 'text/html' } };
+    });
+    await expect(fetchCellInputs(turf.bboxPolygon([-118.22, 34.04, -118.198, 34.058])))
+      .rejects.toThrow(/Map data unavailable.*answered 504/);
+  });
 });

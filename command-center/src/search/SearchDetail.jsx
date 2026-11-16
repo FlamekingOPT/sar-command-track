@@ -290,9 +290,17 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
         const info = [];
         for (let i = 0; i < targets.length; i++) {
           const t = targets[i];
-          const inputs = await fetchCellInputs(t.feature, {
-            onProgress: (done, total) => setGeneratingStatus(`Loading streets ${done}/${total}…`),
-          });
+          let inputs;
+          try {
+            inputs = await fetchCellInputs(t.feature, {
+              onProgress: (done, total) => setGeneratingStatus(done < total ? `Loading streets ${done}/${total} (uncached areas can take a minute)…` : "Building zones…"),
+            });
+          } catch (err) {
+            // Never leave command with no zones: without street data the
+            // generator still makes even, gap-free zones (balanced by area).
+            console.warn('[zone test] street data unavailable:', err);
+            inputs = { streetLines: [], barrierLines: [], tiles: 0, fromOverpass: 0, failed: err.message };
+          }
           setGeneratingStatus('Building zones…');
           await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
           const started = performance.now();
@@ -312,7 +320,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             + `${stats.compartments} compartments, `
             + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
             + `${Math.round(performance.now() - started)} ms`
-            + (inputs.fromOverpass ? `, ${inputs.fromOverpass}/${inputs.tiles} tiles from live Overpass` : ''));
+            + (inputs.fromOverpass ? `, ${inputs.fromOverpass}/${inputs.tiles} tiles from live Overpass` : '')
+            + (inputs.failed ? ` — NO STREET DATA (${inputs.failed}). Zones are even by area only and edges do not follow streets. To retry: delete the zones and Generate again` : ''));
           console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
         }
         notices.push(`TEST generator: ${info.join(' | ')}.`);
