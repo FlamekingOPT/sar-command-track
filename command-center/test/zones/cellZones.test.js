@@ -146,14 +146,14 @@ describe('cellZones', () => {
     expect(snapped.stats.snappedCorners).toBeGreaterThan(0);
     expect(hex.stats.snappedCorners).toBe(0);
     expect(shareOnGridStreets(hex.zones)).toBeLessThan(0.2);
-    expect(shareOnGridStreets(snapped.zones)).toBeGreaterThan(0.6);
+    expect(shareOnGridStreets(snapped.zones)).toBeGreaterThan(0.85);
   });
 
   it('turns corners even when streets cross without a shared point (vector-tile data)', () => {
     // `streets` is long straight lines with no point at the intersections.
     const { zones, stats } = cellZones(square, 12, { streetLines: streets });
     expect(stats.routedEdges).toBeGreaterThan(0);
-    expect(shareOnGridStreets(zones)).toBeGreaterThan(0.6);
+    expect(shareOnGridStreets(zones)).toBeGreaterThan(0.85);
   });
 
   it('stays gap-free and overlap-free when snapping to diagonal, irregular streets', () => {
