@@ -293,6 +293,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           let inputs;
           try {
             inputs = await fetchCellInputs(t.feature, {
+              mapboxToken: import.meta.env.VITE_MAPBOX_TOKEN,
               onProgress: (done, total) => setGeneratingStatus(done < total ? `Loading streets ${done}/${total} (uncached areas can take a minute)…` : "Building zones…"),
             });
           } catch (err) {
@@ -320,7 +321,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             + `${stats.compartments} compartments, `
             + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
             + `${Math.round(performance.now() - started)} ms`
-            + (inputs.fromOverpass ? `, ${inputs.fromOverpass}/${inputs.tiles} tiles from live Overpass` : '')
+            + (inputs.fromMapbox ? ', street data from Mapbox' : '')
+            + (inputs.fromOverpass ? ', street data from public Overpass servers' : '')
             + (inputs.failed ? ` — NO STREET DATA (${inputs.failed}). Zones are even by area only and edges do not follow streets. To retry: delete the zones and Generate again` : ''));
           console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
         }

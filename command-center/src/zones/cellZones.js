@@ -702,6 +702,74 @@ function segmentsTooClose(a, b, c, d, gap) {
     || closestOnSegment(d[0], d[1], a[0], a[1], b[0], b[1])[2] < g2;
 }
 
+// Split street segments wherever two of them meet without a shared end point:
+// a street ending on the side of another (T), or two crossing mid-segment (X).
+// OpenStreetMap data has a point at every junction, but vector-tile data
+// simplifies those points away on straight streets — and a border can only
+// turn a corner where the street network is actually joined.
+const NODE_TOLERANCE_M = 1;
+function nodeSegments(segs) {
+  const C = 60;
+  const grid = new Map();
+  segs.forEach((s, si) => {
+    const gx0 = Math.floor(Math.min(s[0], s[2]) / C), gx1 = Math.floor(Math.max(s[0], s[2]) / C);
+    const gy0 = Math.floor(Math.min(s[1], s[3]) / C), gy1 = Math.floor(Math.max(s[1], s[3]) / C);
+    for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
+      const key = `${gx},${gy}`;
+      let list = grid.get(key);
+      if (!list) grid.set(key, (list = []));
+      list.push(si);
+    }
+  });
+  const cuts = new Map(); // segment index -> positions (0..1) to split at
+  const cut = (si, t, len) => {
+    if (t * len < NODE_TOLERANCE_M || (1 - t) * len < NODE_TOLERANCE_M) return; // at an end already
+    let list = cuts.get(si);
+    if (!list) cuts.set(si, (list = []));
+    list.push(t);
+  };
+  for (const list of grid.values()) {
+    for (let i = 0; i < list.length; i++) {
+      const a = segs[list[i]];
+      const rx = a[2] - a[0], ry = a[3] - a[1];
+      const la = Math.hypot(rx, ry);
+      if (!la) continue;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = segs[list[j]];
+        const sx = b[2] - b[0], sy = b[3] - b[1];
+        const lb = Math.hypot(sx, sy);
+        if (!lb) continue;
+        const denom = rx * sy - ry * sx;
+        if (Math.abs(denom) < 1e-9 * la * lb + 1e-12) continue; // parallel
+        const qx = b[0] - a[0], qy = b[1] - a[1];
+        const t = (qx * sy - qy * sx) / denom;
+        const u = (qx * ry - qy * rx) / denom;
+        const ta = NODE_TOLERANCE_M / la, tb = NODE_TOLERANCE_M / lb;
+        if (t < -ta || t > 1 + ta || u < -tb || u > 1 + tb) continue;
+        cut(list[i], t, la);
+        cut(list[j], u, lb);
+      }
+    }
+  }
+  if (!cuts.size) return segs;
+  const out = [];
+  segs.forEach((s, si) => {
+    const list = cuts.get(si);
+    if (!list) { out.push(s); return; }
+    list.sort((p, q) => p - q);
+    const len = Math.hypot(s[2] - s[0], s[3] - s[1]);
+    let px = s[0], py = s[1], last = 0;
+    for (const t of list) {
+      if ((t - last) * len < NODE_TOLERANCE_M) continue; // same junction seen twice
+      const x = s[0] + (s[2] - s[0]) * t, y = s[1] + (s[3] - s[1]) * t;
+      out.push([px, py, x, y]);
+      px = x; py = y; last = t;
+    }
+    out.push([px, py, s[2], s[3]]);
+  });
+  return out;
+}
+
 // Make zone borders follow streets. Two moves, both applied to the shared
 // border graph so neighbouring zones always change together:
 //   1. slide each corner onto the nearest street point (preferring a street
@@ -715,8 +783,9 @@ function segmentsTooClose(a, b, c, d, gap) {
 // directions in their original rotational order. Anything that breaks a rule
 // is undone — street paths first, then the corner that moved farthest — until
 // the whole graph is clean.
-function snapCorners(graph, segs, reach, R) {
+function snapCorners(graph, rawSegs, reach, R) {
   const { pos, adj, outer, across } = graph;
+  const segs = nodeSegments(rawSegs);
   const place = new Map(); // corner key -> snapped [x, y], or null when dropped
   const moved = new Map(); // corner key -> distance moved
   const onSeg = new Map(); // corner key -> index of the segment it sits on
@@ -763,13 +832,23 @@ function snapCorners(graph, segs, reach, R) {
   const snapped = place.size;
   const at = k => place.get(k) ?? pos.get(k);
 
-  // Street network: segments joined where they share an end point.
-  const nodeId = new Map();
+  // Street network: segments joined where their end points meet (within
+  // NODE_TOLERANCE_M, so pieces cut at a tile edge or a junction rejoin).
+  const nodeCells = new Map(); // 1-unit grid cell -> node ids in it
   const nodeXY = [], nodeAdj = [];
   const nodeOf = (x, y) => {
-    const key = `${Math.round(x * 10)},${Math.round(y * 10)}`;
-    let id = nodeId.get(key);
-    if (id === undefined) { id = nodeXY.length; nodeId.set(key, id); nodeXY.push([x, y]); nodeAdj.push([]); }
+    const gx = Math.floor(x / NODE_TOLERANCE_M), gy = Math.floor(y / NODE_TOLERANCE_M);
+    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iy = gy - 1; iy <= gy + 1; iy++) {
+      for (const id of nodeCells.get(`${ix},${iy}`) ?? []) {
+        if (Math.hypot(nodeXY[id][0] - x, nodeXY[id][1] - y) <= NODE_TOLERANCE_M) return id;
+      }
+    }
+    const id = nodeXY.length;
+    nodeXY.push([x, y]);
+    nodeAdj.push([]);
+    const key = `${gx},${gy}`;
+    if (!nodeCells.has(key)) nodeCells.set(key, []);
+    nodeCells.get(key).push(id);
     return id;
   };
   const segNodes = segs.map(s => {

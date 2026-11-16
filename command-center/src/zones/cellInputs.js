@@ -1,6 +1,7 @@
 import * as turf from '@turf/turf';
 import { paddedBbox } from './subdivider';
 import { cacheTileKeys, STREET_TILE_BASE } from './overpass';
+import { fetchMapboxWays } from './mapboxStreets';
 
 // TEST VERSION ONLY — inputs for the cell-based zone prototype (cellZones.js).
 // Reached only when the build sets VITE_ZONE_TEST=1 (see SearchDetail.jsx);
@@ -96,8 +97,10 @@ export async function queryOverpassFast(query) {
   throw new Error(`no street-data server answered (${lastError?.message ?? 'unknown error'})`);
 }
 
-// Cached street tiles first, live Overpass for any tile the cache lacks.
-export async function fetchCellInputs(boundary, { onProgress } = {}) {
+// Street data for one boundary. Sources, in order: our own cached street
+// tiles; Mapbox vector tiles for whatever the cache lacks (when a token is
+// given); the public Overpass servers as the last resort.
+export async function fetchCellInputs(boundary, { onProgress, mapboxToken } = {}) {
   const need = paddedBbox(boundary);
   const tiles = cacheTileKeys(need);
   const wayById = new Map();
@@ -120,27 +123,41 @@ export async function fetchCellInputs(boundary, { onProgress } = {}) {
     if (data) onProgress?.(++loaded, tiles.length);
     return data;
   }));
-  // Everything the cache lacks goes to the live servers as ONE request for
-  // the part of the search area those tiles cover (one slow answer, not one
-  // per tile).
+  // Everything the cache lacks is fetched live as ONE area: the part of the
+  // search area those tiles cover.
   let box = null;
-  let fromOverpass = 0;
+  let uncached = 0;
   cached.forEach((data, i) => {
     if (data) { take(data); return; }
-    fromOverpass++;
+    uncached++;
     const t = tiles[i].bbox;
     const part = [Math.max(t[0], need[0]), Math.max(t[1], need[1]), Math.min(t[2], need[2]), Math.min(t[3], need[3])];
     box = box
       ? [Math.min(box[0], part[0]), Math.min(box[1], part[1]), Math.max(box[2], part[2]), Math.max(box[3], part[3])]
       : part;
   });
+  let fromMapbox = 0, fromOverpass = 0;
   if (box) {
-    try {
-      take(await queryOverpassFast(buildCellQuery(box)));
-    } catch (err) {
-      throw new Error(`Map data unavailable (${fromOverpass} of ${tiles.length} map tiles not in our cache): ${err.message}`);
+    let mapboxError = null;
+    if (mapboxToken) {
+      try {
+        take(await fetchMapboxWays(box, mapboxToken));
+        fromMapbox = uncached;
+      } catch (err) {
+        mapboxError = err;
+        console.warn('[zone test] Mapbox street data failed, trying Overpass:', err);
+      }
+    }
+    if (!fromMapbox) {
+      try {
+        take(await queryOverpassFast(buildCellQuery(box)));
+        fromOverpass = uncached;
+      } catch (err) {
+        const why = mapboxError ? `Mapbox: ${mapboxError.message}; Overpass: ${err.message}` : err.message;
+        throw new Error(`Map data unavailable (${uncached} of ${tiles.length} map tiles not in our cache): ${why}`);
+      }
     }
   }
   onProgress?.(tiles.length, tiles.length);
-  return { ...classifyForCells([...wayById.values()]), tiles: tiles.length, fromOverpass };
+  return { ...classifyForCells([...wayById.values()]), tiles: tiles.length, fromMapbox, fromOverpass };
 }
