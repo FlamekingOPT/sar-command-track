@@ -464,6 +464,7 @@ export function cellZones(boundary, zoneCount, {
         routedEdges: snap.routed,
         reattachedFragments: reattached,
       },
+      offStreetM: snap.offStreetM ?? 0,
     };
     run.effort = measure(run);
     return run;
@@ -519,6 +520,7 @@ export function cellZones(boundary, zoneCount, {
   if (snapToStreets && snapSegs.length && best.zones.length > 1) {
     let cur = best;
     let stall = 0;
+    const offStreetLimit = best.offStreetM + 2 * R;
     const tabu = new Set();
     while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && spreadOf(best.effort) > BALANCE_GOOD_ENOUGH) {
       const effortOf = new Map(cur.ids.map((id, zi) => [id, cur.effort[zi]]));
@@ -569,7 +571,8 @@ export function cellZones(boundary, zoneCount, {
       repairContiguity(cells, nb, blocked);
       const next = outline();
       balanceRounds++;
-      const worse = next.zones.length < cur.zones.length || unevenness(next.effort) > unevenness(cur.effort) * 1.0001;
+      // Balance never buys itself with border pulled off the streets.
+      const worse = next.zones.length < cur.zones.length || next.offStreetM > offStreetLimit || unevenness(next.effort) > unevenness(cur.effort) * 1.0001;
       if (worse) {
         for (let i = 0; i < n; i++) cells[i].zone = cur.cellZone[i];
         for (const key of tried) tabu.add(key);
@@ -597,6 +600,7 @@ export function cellZones(boundary, zoneCount, {
       refineMoves,
       ...best.stats,
       balanceRounds,
+      offStreetM: Math.round(best.offStreetM),
       effortSpread: Math.round(spreadOf(best.effort) * 100) / 100,
     },
   };
@@ -1118,7 +1122,9 @@ function snapCorners(graph, rawSegs, reach, R) {
     };
     // A metre of street costs more the farther it is from the border.
     const cost = (len, d1, d2) => len * (1 + ((d1 + d2) / (2 * R)) ** 2);
-    const limit = 3 * lineLen + 4 * R;
+    // Budget in penalised metres: generous, because the corridor already
+    // bounds how far the path can wander.
+    const limit = 25 * lineLen + 25 * R;
     const da = devXY(pa[0], pa[1]), db = devXY(pb[0], pb[1]);
     const dist = new Map(), prev = new Map(), done = new Set();
     const heap = [];
@@ -1184,29 +1190,44 @@ function snapCorners(graph, rawSegs, reach, R) {
   }
   const hopOf = e => (e.r.pts.length ? (e.head ? e.r.pts[0] : e.r.pts[e.r.pts.length - 1]) : null);
   const same = (p, q) => Math.abs(p[0] - q[0]) < 1e-6 && Math.abs(p[1] - q[1]) < 1e-6;
-  for (const [k, list] of endsAt) {
-    if (list.length < 2) continue;
-    for (let guard = 0; guard < 200; guard++) {
-      let X = null;
-      for (let i = 0; i < list.length && !X; i++) {
-        const hi = hopOf(list[i]);
-        if (!hi) continue;
-        for (let j = i + 1; j < list.length; j++) {
-          const hj = hopOf(list[j]);
-          if (hj && same(hi, hj)) { X = hi; break; }
+  // Two paths leave a corner "along the same street" when their first steps
+  // point the same way; the corner moves to the nearer of the two first
+  // points. Repeated until nothing moves, since one move can set up another.
+  const ZIP_ANGLE = 0.035;
+  const sameWay = (P, h1, h2) => {
+    const a1 = Math.atan2(h1[1] - P[1], h1[0] - P[0]), a2 = Math.atan2(h2[1] - P[1], h2[0] - P[0]);
+    return Math.abs(((a1 - a2 + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) < ZIP_ANGLE;
+  };
+  for (let sweep = 0, changed = true; sweep < 12 && changed; sweep++) {
+    changed = false;
+    for (const [k, list] of endsAt) {
+      if (list.length < 2) continue;
+      for (let guard = 0; guard < 200; guard++) {
+        const P = place.get(k);
+        let X = null;
+        for (let a = 0; a < list.length && !X; a++) {
+          const ha = hopOf(list[a]);
+          if (!ha) continue;
+          for (let b = a + 1; b < list.length; b++) {
+            const hb = hopOf(list[b]);
+            if (!hb || !(same(ha, hb) || sameWay(P, ha, hb))) continue;
+            X = Math.hypot(ha[0] - P[0], ha[1] - P[1]) <= Math.hypot(hb[0] - P[0], hb[1] - P[1]) ? ha : hb;
+            break;
+          }
         }
+        if (!X) break;
+        for (const e of list) {
+          const h = hopOf(e);
+          if (h && same(h, X)) { if (e.head) e.r.pts.shift(); else e.r.pts.pop(); }
+          else if (h && sameWay(P, h, X)) continue; // already heading past the new corner
+          else if (e.head) e.r.pts.unshift(P);
+          else e.r.pts.push(P);
+        }
+        place.set(k, X);
+        const p0 = pos.get(k);
+        moved.set(k, Math.hypot(X[0] - p0[0], X[1] - p0[1]));
+        changed = true;
       }
-      if (!X) break;
-      const P = place.get(k);
-      for (const e of list) {
-        const h = hopOf(e);
-        if (h && same(h, X)) { if (e.head) e.r.pts.shift(); else e.r.pts.pop(); }
-        else if (e.head) e.r.pts.unshift(P);
-        else e.r.pts.push(P);
-      }
-      place.set(k, X);
-      const p0 = pos.get(k);
-      moved.set(k, Math.hypot(X[0] - p0[0], X[1] - p0[1]));
     }
   }
 
@@ -1333,7 +1354,14 @@ function snapCorners(graph, rawSegs, reach, R) {
   if (!clean) { // could not settle: keep the plain hexagon outline
     undone += place.size;
     place.clear();
-    return { place, via, snapped, undone, dropped: 0, routed: 0 };
+    return { place, via, snapped, undone, dropped: 0, routed: 0, offStreetM: Infinity };
+  }
+
+  // Border length left off the streets (hull edges aside).
+  let offStreetM = 0;
+  for (const sp of buildSpans()) {
+    if (sp.route || (outer.has(sp.a) && outer.has(sp.b))) continue;
+    offStreetM += Math.hypot(sp.pts[1][0] - sp.pts[0][0], sp.pts[1][1] - sp.pts[0][1]);
   }
 
   let routed = 0;
@@ -1361,7 +1389,7 @@ function snapCorners(graph, rawSegs, reach, R) {
       dropped++;
     }
   }
-  return { place, via, snapped, undone, dropped, routed };
+  return { place, via, snapped, undone, dropped, routed, offStreetM };
 }
 
 // Shift zone borders onto streets: a border cell changes zone when that
