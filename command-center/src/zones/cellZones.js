@@ -54,7 +54,7 @@ const REFINE_PASSES = 12;
 // Moving borders onto streets shifts work between zones. The generator
 // measures each finished zone, hands a strip of cells from a heavy zone to a
 // lighter neighbour, and redraws — keeping the most even result.
-const BALANCE_ROUNDS = 24;
+const BALANCE_ROUNDS = 30;
 const BALANCE_STALL = 6;          // rounds without improvement before stopping
 const BALANCE_GOOD_ENOUGH = 1.1;  // max ÷ min effort at which it stops early
 const BALANCE_MIN_GAP = 0.06;     // neighbours closer than this share of a fair load are left alone
@@ -520,8 +520,11 @@ export function cellZones(boundary, zoneCount, {
   if (snapToStreets && snapSegs.length && best.zones.length > 1) {
     let cur = best;
     let stall = 0;
-    const offStreetLimit = best.offStreetM + 2 * R;
+    const offStreetLimit = best.offStreetM * 1.1 + 2 * R;
     const tabu = new Set();
+    // Several pairs of zones trade at once until a round goes wrong; after
+    // that one pair at a time, so a bad trade is not blamed on good ones.
+    let single = false;
     while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && spreadOf(best.effort) > BALANCE_GOOD_ENOUGH) {
       const effortOf = new Map(cur.ids.map((id, zi) => [id, cur.effort[zi]]));
       const fair = cur.effort.reduce((t, e) => t + e, 0) / cur.effort.length;
@@ -566,6 +569,7 @@ export function cellZones(boundary, zoneCount, {
         movedCells += taken;
         busy.add(p.A); busy.add(p.B);
         tried.push(`${p.A}|${p.B}`);
+        if (single) break;
       }
       if (!movedCells) break;
       repairContiguity(cells, nb, blocked);
@@ -575,13 +579,13 @@ export function cellZones(boundary, zoneCount, {
       const worse = next.zones.length < cur.zones.length || next.offStreetM > offStreetLimit || unevenness(next.effort) > unevenness(cur.effort) * 1.0001;
       if (worse) {
         for (let i = 0; i < n; i++) cells[i].zone = cur.cellZone[i];
-        for (const key of tried) tabu.add(key);
-        stall++;
+        if (single || tried.length === 1) { for (const key of tried) tabu.add(key); stall++; }
+        single = true;
         continue;
       }
       cur = next;
       if (cur.zones.length >= best.zones.length && unevenness(cur.effort) < unevenness(best.effort) * 0.9999) { best = cur; stall = 0; }
-      else stall++;
+      else if (unevenness(cur.effort) > unevenness(best.effort) * 1.0001) stall++;
     }
   }
   const zones = best.zones;
@@ -1192,12 +1196,16 @@ function snapCorners(graph, rawSegs, reach, R) {
   const same = (p, q) => Math.abs(p[0] - q[0]) < 1e-6 && Math.abs(p[1] - q[1]) < 1e-6;
   // Two paths leave a corner "along the same street" when their first steps
   // point the same way; the corner moves to the nearer of the two first
-  // points. Repeated until nothing moves, since one move can set up another.
+  // points. That point may be the next corner along: the two corners then
+  // share one intersection and four zones meet there. Repeated until nothing
+  // moves, since one move can set up another.
   const ZIP_ANGLE = 0.035;
   const sameWay = (P, h1, h2) => {
     const a1 = Math.atan2(h1[1] - P[1], h1[0] - P[0]), a2 = Math.atan2(h2[1] - P[1], h2[0] - P[0]);
     return Math.abs(((a1 - a2 + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) < ZIP_ANGLE;
   };
+  const farOf = e => (e.head ? chains[e.r.ci][e.r.j] : chains[e.r.ci][e.r.i]);
+  const aim = e => hopOf(e) ?? place.get(farOf(e));
   for (let sweep = 0, changed = true; sweep < 12 && changed; sweep++) {
     changed = false;
     for (const [k, list] of endsAt) {
@@ -1206,21 +1214,25 @@ function snapCorners(graph, rawSegs, reach, R) {
         const P = place.get(k);
         let X = null;
         for (let a = 0; a < list.length && !X; a++) {
-          const ha = hopOf(list[a]);
-          if (!ha) continue;
+          const ha = aim(list[a]);
+          if (!ha || same(ha, P)) continue;
           for (let b = a + 1; b < list.length; b++) {
-            const hb = hopOf(list[b]);
-            if (!hb || !(same(ha, hb) || sameWay(P, ha, hb))) continue;
+            const hb = aim(list[b]);
+            if (!hb || same(hb, P) || !(same(ha, hb) || sameWay(P, ha, hb))) continue;
             X = Math.hypot(ha[0] - P[0], ha[1] - P[1]) <= Math.hypot(hb[0] - P[0], hb[1] - P[1]) ? ha : hb;
             break;
           }
         }
         if (!X) break;
         for (const e of list) {
-          const h = hopOf(e);
-          if (h && same(h, X)) { if (e.head) e.r.pts.shift(); else e.r.pts.pop(); }
-          else if (h && sameWay(P, h, X)) continue; // already heading past the new corner
-          else if (e.head) e.r.pts.unshift(P);
+          const h = aim(e);
+          if (!h || same(h, P)) continue; // already merged with its far corner: now a straight step back to it
+          if (same(h, X)) {
+            if (hopOf(e)) { if (e.head) e.r.pts.shift(); else e.r.pts.pop(); }
+            continue; // no point between: the corner lands on the far corner
+          }
+          if (sameWay(P, h, X)) continue; // already heading past the new corner
+          if (e.head) e.r.pts.unshift(P);
           else e.r.pts.push(P);
         }
         place.set(k, X);
@@ -1250,6 +1262,10 @@ function snapCorners(graph, rawSegs, reach, R) {
         }
       }
     });
+    for (const sp of spans) {
+      sp.pts = sp.pts.filter((p, t) => t === 0 || !same(p, sp.pts[t - 1]));
+      sp.collapsed = sp.pts.length < 2;
+    }
     return spans;
   };
 
@@ -1261,6 +1277,14 @@ function snapCorners(graph, rawSegs, reach, R) {
   for (let pass = 0; pass < SNAP_MAX_PASSES && !clean; pass++) {
     const spans = buildSpans();
     const touched = spans.map(s => !!s.route || place.has(s.a) || place.has(s.b));
+    // Corners snapped to the same point act as one corner.
+    const byPos = new Map();
+    const canon = k => {
+      if (!place.has(k)) return k;
+      const p = place.get(k), key = `${p[0].toFixed(3)},${p[1].toFixed(3)}`;
+      if (!byPos.has(key)) byPos.set(key, k);
+      return byPos.get(key);
+    };
     const undoCorner = new Set(), undoRoute = new Set();
     const blame = (sis, ks) => {
       let worst = null, longest = -1;
@@ -1297,8 +1321,8 @@ function snapCorners(graph, rawSegs, reach, R) {
     });
     // Two pieces of different spans may touch only where both start at a
     // corner the spans share.
-    const meetAtCorner = (S, P, T, Q) => (P[5] && ((Q[5] && S.a === T.a) || (Q[6] && S.a === T.b)))
-      || (P[6] && ((Q[5] && S.b === T.a) || (Q[6] && S.b === T.b)));
+    const meetAtCorner = (S, P, T, Q) => (P[5] && ((Q[5] && canon(S.a) === canon(T.a)) || (Q[6] && canon(S.a) === canon(T.b))))
+      || (P[6] && ((Q[5] && canon(S.b) === canon(T.a)) || (Q[6] && canon(S.b) === canon(T.b))));
     for (const list of grid.values()) {
       for (let i = 0; i < list.length; i++) {
         const P = pieces[list[i]];
@@ -1315,14 +1339,37 @@ function snapCorners(graph, rawSegs, reach, R) {
         }
       }
     }
-    const incident = new Map(); // corner -> [{ si, hop, orig, far }]
+    const incident = new Map(); // corner -> [{ si, hop, orig, far, k }]
+    const joins = []; // collapsed spans: [corner, its original neighbour that way, other corner, its neighbour]
     spans.forEach((s, si) => {
+      if (s.collapsed) { joins.push([s.a, s.na, s.b, s.nb]); return; }
       const n = s.pts.length;
       for (const [k, hop, orig, far] of [[s.a, s.pts[1], s.na, s.b], [s.b, s.pts[n - 2], s.nb, s.a]]) {
-        if (!incident.has(k)) incident.set(k, []);
-        incident.get(k).push({ si, hop, orig, far });
+        const c = canon(k);
+        if (!incident.has(c)) incident.set(c, []);
+        incident.get(c).push({ si, hop, orig, far, k });
       }
     });
+    // Two corners on one intersection: their borders must leave in the order
+    // they had around the (now vanished) edge between the corners.
+    const fourWayOk = (corners, list, angles) => {
+      if (corners.length !== 2) return false;
+      const jn = joins.find(q => (q[0] === corners[0] && q[2] === corners[1]) || (q[0] === corners[1] && q[2] === corners[0]));
+      if (!jn) return false;
+      const want = [];
+      for (const [k, toward] of [[jn[0], jn[1]], [jn[2], jn[3]]]) {
+        const p0 = pos.get(k);
+        const base = Math.atan2(pos.get(toward)[1] - p0[1], pos.get(toward)[0] - p0[0]);
+        const rel = e => (Math.atan2(pos.get(e.orig)[1] - p0[1], pos.get(e.orig)[0] - p0[0]) - base + 2 * TWO_PI) % TWO_PI;
+        const mine = list.map((e, t) => t).filter(t => list[t].k === k);
+        mine.sort((x, y) => rel(list[x]) - rel(list[y]));
+        want.push(...mine);
+      }
+      const got = list.map((e, t) => t).sort((x, y) => angles[x] - angles[y]);
+      if (want.length !== list.length) return false;
+      const s0 = got.indexOf(want[0]);
+      return want.every((w, t) => got[(s0 + t) % want.length] === w);
+    };
     for (const [k, list] of incident) {
       if (!list.some(e => touched[e.si])) continue;
       const pk = at(k);
@@ -1334,13 +1381,15 @@ function snapCorners(graph, rawSegs, reach, R) {
           if (diff < MIN_ANGLE) { bad = true; break; }
         }
       }
-      if (!bad && list.length === 3) {
+      const corners = [...new Set(list.map(e => e.k))];
+      if (!bad && corners.length > 1) bad = !fourWayOk(corners, list, angles);
+      else if (!bad && list.length === 3) {
         const p0 = pos.get(k);
         const orig = list.map(e => Math.atan2(pos.get(e.orig)[1] - p0[1], pos.get(e.orig)[0] - p0[0]));
         const turn = a => ((a[1] - a[0] + TWO_PI) % TWO_PI) < ((a[2] - a[0] + TWO_PI) % TWO_PI);
         if (turn(orig) !== turn(angles)) bad = true;
       }
-      if (bad) blame(list.map(e => e.si), [k, ...list.map(e => e.far)]);
+      if (bad) blame(list.map(e => e.si), [...corners, ...list.map(e => e.far)]);
     }
     if (!undoCorner.size && !undoRoute.size) { clean = true; break; }
     for (const r of undoRoute) r.dead = true;
@@ -1360,7 +1409,7 @@ function snapCorners(graph, rawSegs, reach, R) {
   // Border length left off the streets (hull edges aside).
   let offStreetM = 0;
   for (const sp of buildSpans()) {
-    if (sp.route || (outer.has(sp.a) && outer.has(sp.b))) continue;
+    if (sp.route || sp.pts.length < 2 || (outer.has(sp.a) && outer.has(sp.b))) continue;
     offStreetM += Math.hypot(sp.pts[1][0] - sp.pts[0][0], sp.pts[1][1] - sp.pts[0][1]);
   }
 
