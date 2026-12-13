@@ -3,6 +3,8 @@ import mapboxgl from 'mapbox-gl';
 import MapboxDraw from '@mapbox/mapbox-gl-draw';
 import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
 import * as turf from '@turf/turf';
+import { pinKey } from '../pins/pinLedger';
+import { canFinishPolygon, fitPadding } from './drawHelpers';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
 import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
@@ -14,7 +16,7 @@ const STATUS_COLORS = {
   in_progress: '#f59e0b', searched: '#22c55e', needs_re_search: '#ef4444',
 };
 
-export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinClick, noteDrawType = null, onNoteDrawn, onNoteDrawCancelled, zoneNotes = null, onNoteClick }, ref) {
+export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null, compact = false, onDrawCanFinishChange, onBoundarySelect, onDrawExit, noteDrawType = null, onNoteDrawn, onNoteDrawCancelled, zoneNotes = null, onNoteClick }, ref) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const drawRef = useRef(null);
@@ -22,10 +24,16 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   const onFeatureDrawnRef = useRef(onFeatureDrawn);
   const pinDropModeRef = useRef(pinDropMode);
   const onPinDropRef = useRef(onPinDrop);
-  const onPinClickRef = useRef(onPinClick);
+  const onPinSelectRef = useRef(onPinSelect);
+  const onDrawCanFinishChangeRef = useRef(onDrawCanFinishChange);
+  const onBoundarySelectRef = useRef(onBoundarySelect);
+  useEffect(() => { onDrawCanFinishChangeRef.current = onDrawCanFinishChange; }, [onDrawCanFinishChange]);
+  useEffect(() => { onBoundarySelectRef.current = onBoundarySelect; }, [onBoundarySelect]);
+  const onDrawExitRef = useRef(onDrawExit);
+  useEffect(() => { onDrawExitRef.current = onDrawExit; }, [onDrawExit]);
   useEffect(() => { pinDropModeRef.current = pinDropMode; }, [pinDropMode]);
   useEffect(() => { onPinDropRef.current = onPinDrop; }, [onPinDrop]);
-  useEffect(() => { onPinClickRef.current = onPinClick; }, [onPinClick]);
+  useEffect(() => { onPinSelectRef.current = onPinSelect; }, [onPinSelect]);
   // State (not a ref/isStyleLoaded check) so the data effects below re-run once
   // the map + sources are ready. Firestore data usually arrives before the map
   // finishes loading; without this the effects return early and never retry,
@@ -171,6 +179,15 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         },
         paint: { 'text-color': '#5b21b6', 'text-halo-color': '#ffffff', 'text-halo-width': 1.5 } });
 
+      // Ring around whichever pin is selected in the Pins tab — one ring layer
+      // per source (command pins and searcher finds live in separate sources),
+      // both filtered on the namespaced `key` so only one can ever match.
+      for (const source of ['command-pins', 'live-markers']) {
+        map.addLayer({ id: `${source}-selected-ring`, type: 'circle', source,
+          filter: ['==', ['get', 'key'], ''],
+          paint: { 'circle-radius': 14, 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-width': 3, 'circle-stroke-color': '#2563eb' } });
+      }
+
       // The search's command base — one point, always visible over everything
       // else on the map (it's the one landmark that never gets buried under
       // zones/tracks).
@@ -276,6 +293,35 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         else onBoundaryEditedRef.current?.({ id, geometry: f.geometry });
       }
     });
+    // Touch drawing (compact mode bar): report whether the in-progress
+    // polygon has enough points for Finish. The shape being drawn is the
+    // newest feature in Draw while in draw_polygon.
+    let lastCanFinish = null;
+    const reportCanFinish = () => {
+      let can = false;
+      if (draw.getMode() === 'draw_polygon') {
+        const all = draw.getAll().features;
+        can = canFinishPolygon(all[all.length - 1]?.geometry?.coordinates?.[0]);
+      }
+      if (can !== lastCanFinish) { lastCanFinish = can; onDrawCanFinishChangeRef.current?.(can); }
+    };
+    map.on('draw.render', reportCanFinish);
+    map.on('draw.modechange', reportCanFinish);
+    // Draw can leave draw_polygon on its own (tapping a placed vertex, Esc,
+    // Enter). With fewer than 3 points it discards the shape without a
+    // draw.create, so drawMode would stay 'boundary' with Draw no longer
+    // drawing — taps do nothing and only Cancel gets out. Tell the parent.
+    // (Our own changeMode calls are silent and don't land here.)
+    map.on('draw.modechange', e => {
+      if (e.mode !== 'draw_polygon' && drawModeRef.current !== 'idle' && !zoneEditIdRef.current) {
+        onDrawExitRef.current?.();
+      }
+    });
+    map.on('draw.selectionchange', e => {
+      if (zoneEditIdRef.current) return; // the zone under reshape isn't a boundary
+      onBoundarySelectRef.current?.(e.features?.[0] ? String(e.features[0].id) : null);
+    });
+
     map.on('draw.delete', e => {
       for (const f of e.features) {
         const id = String(f.id);
@@ -308,21 +354,30 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     map.on('click', 'zones-fill', e => {
       if (pinDropModeRef.current) return; // dropping a pin takes priority over zone selection
       if (noteDrawTypeRef.current || noteJustDrawn) return; // clicks are drawing a zone note
+      // A pin sits on top of a zone; the click belongs to the pin (its own
+      // handler selects it), not to the zone underneath as well.
+      if (map.queryRenderedFeatures(e.point, { layers: ['command-pins-dot', 'live-markers-dot'] }).length) return;
       const hit = e.features?.[0];
       if (hit) onZoneClickRef.current?.(hit.properties.id);
     });
     map.on('mouseenter', 'zones-fill', () => { map.getCanvas().style.cursor = 'pointer'; });
     map.on('mouseleave', 'zones-fill', () => { map.getCanvas().style.cursor = ''; });
 
-    map.on('click', 'command-pins-dot', e => {
-      if (pinDropModeRef.current) return; // let the generic handler below drop a new pin instead
-      const hit = e.features?.[0];
-      if (hit) onPinClickRef.current?.({ id: hit.properties.id, note: hit.properties.note });
-    });
-    map.on('mouseenter', 'command-pins-dot', () => {
-      if (!pinDropModeRef.current) map.getCanvas().style.cursor = 'pointer';
-    });
-    map.on('mouseleave', 'command-pins-dot', () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
+    // Clicking a pin (command's or a searcher's find) SELECTS it — the Pins
+    // tab opens on its row. It used to pop a delete confirm, which turned any
+    // click meant to inspect a pin into a misfire risk; delete now lives only
+    // on the ledger row's ✕ (spec 2026-12-12-pin-ledger).
+    for (const layer of ['command-pins-dot', 'live-markers-dot']) {
+      map.on('click', layer, e => {
+        if (pinDropModeRef.current) return; // let the generic handler below drop a new pin instead
+        const hit = e.features?.[0];
+        if (hit) onPinSelectRef.current?.(hit.properties.key);
+      });
+      map.on('mouseenter', layer, () => {
+        if (!pinDropModeRef.current) map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
+    }
 
     // Zone notes open from their outline or numbered marker, not their fill —
     // an area note can cover many zones and must not swallow clicks on them.
@@ -352,6 +407,14 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       onPinDropRef.current?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
     });
 
+    // Mapbox only listens to window resizes. The container also changes size
+    // without one — switching desktop ↔ compact layout (side panel appears or
+    // goes), or dragging the panel's width — and the canvas would stay at its
+    // old size, leaving blank map.
+    const resizeObserver = new ResizeObserver(() => map.resize());
+    resizeObserver.observe(containerRef.current);
+    map.on('remove', () => resizeObserver.disconnect());
+
     mapRef.current = map;
     drawRef.current = draw;
     return () => {
@@ -361,12 +424,47 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // bottomInset: px hidden behind the compact bottom sheet, so the target
+  // lands in the visible part of the map rather than under the sheet.
   useImperativeHandle(ref, () => ({
-    flyToZone(zone) {
+    flyToZone(zone, { bottomInset = 0 } = {}) {
       const map = mapRef.current;
       if (!map || !zone?.polygon) return;
       const [minX, minY, maxX, maxY] = turf.bbox(zone.polygon);
-      map.fitBounds([[minX, minY], [maxX, maxY]], { padding: 120, maxZoom: 18, duration: 800 });
+      const { clientWidth: width, clientHeight: height } = map.getContainer();
+      // retainPadding: false — otherwise Mapbox keeps the sheet inset as the
+      // camera's padding afterwards, shifting the centre and later flies.
+      map.fitBounds([[minX, minY], [maxX, maxY]], {
+        padding: fitPadding({ width, height, bottomInset }), maxZoom: 18, duration: 800, retainPadding: false,
+      });
+    },
+    flyToPoint({ lat, lng }, { bottomInset = 0 } = {}) {
+      const map = mapRef.current;
+      if (!map || typeof lat !== 'number' || typeof lng !== 'number') return;
+      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800, retainPadding: false,
+        padding: { top: 0, left: 0, right: 0, bottom: Math.min(bottomInset, Math.max(0, map.getContainer().clientHeight - 60)) } });
+    },
+    // Compact mode bar: Finish keeps every tapped point — on touch, Draw
+    // keeps a follow vertex at the last tap, which is what onStop removes.
+    finishDrawing() {
+      const draw = drawRef.current;
+      if (draw?.getMode() === 'draw_polygon') draw.changeMode('simple_select');
+    },
+    cancelDrawing() {
+      const draw = drawRef.current;
+      if (draw?.getMode() === 'draw_polygon') draw.trash(); // deletes the in-progress shape silently
+    },
+    // Deletes the boundary selected in Draw through the normal draw.delete
+    // path, so onBoundaryDeleted's confirm rules apply.
+    deleteSelectedBoundary() {
+      const draw = drawRef.current;
+      if (!draw) return;
+      const [id] = draw.getSelectedIds();
+      if (!id) return;
+      // A second tap on a selected boundary puts Draw in direct_select
+      // (corner editing), where trash would remove a vertex instead.
+      if (draw.getMode() === 'direct_select') draw.changeMode('simple_select', { featureIds: [id] });
+      if (draw.getMode() === 'simple_select') draw.trash();
     },
   }), []);
 
@@ -406,6 +504,11 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     // enough to get here). Wait; this re-runs when the note drawing ends, and
     // the draw.set below then also clears anything the note left behind.
     if (noteDrawType) return;
+    // draw.set() replaces every Draw feature — including a boundary still
+    // being drawn — and drops Draw out of draw_polygon. Hold the sync until
+    // drawing ends (drawMode is a dep, so it runs then). Seen when rotating /
+    // unfolding mid-draw switches layout and the lock set changes.
+    if (drawMode !== 'idle' && draw.getMode() === 'draw_polygon') return;
     const editingZone = zoneEditId ? zonesRef.current.find(z => z.id === zoneEditId) : null;
     if (editingZone?.polygon) {
       // Reshaping puts ONLY that zone in Draw: boundaries drop to the read-only
@@ -430,13 +533,16 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       map.getSource('boundary')?.setData(turf.featureCollection(
         locked.map(b => ({ type: 'Feature', geometry: b.geometry, properties: {} }))
       ));
+      // draw.set() clears Draw's selection without a selectionchange event
+      // (e.g. after a cancelled delete confirm) — keep the parent in step.
+      onBoundarySelectRef.current?.(draw.getSelectedIds()[0] ?? null);
     } else {
       draw.set({ type: 'FeatureCollection', features: [] });
       map.getSource('boundary')?.setData(turf.featureCollection(
         boundaries.map(b => ({ type: 'Feature', geometry: b.geometry, properties: {} }))
       ));
     }
-  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds, noteDrawType]);
+  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds, noteDrawType, drawMode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -489,7 +595,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     if (!map || !mapLoaded) return;
     map.getSource('live-markers')?.setData(
-      turf.featureCollection(liveMarkers.map(m => turf.point([m.lng, m.lat], { note: m.note ?? '' })))
+      turf.featureCollection(liveMarkers.map(m => turf.point([m.lng, m.lat], { id: m.id, key: pinKey('marker', m.id), note: m.note ?? '' })))
     );
   }, [liveMarkers, mapLoaded]);
 
@@ -497,9 +603,17 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     if (!map || !mapLoaded) return;
     map.getSource('command-pins')?.setData(
-      turf.featureCollection(pins.map(p => turf.point([p.lng, p.lat], { id: p.id, note: p.note ?? '' })))
+      turf.featureCollection(pins.map(p => turf.point([p.lng, p.lat], { id: p.id, key: pinKey('pin', p.id), note: p.note ?? '' })))
     );
   }, [pins, mapLoaded]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    for (const source of ['command-pins', 'live-markers']) {
+      map.setFilter(`${source}-selected-ring`, ['==', ['get', 'key'], selectedPinKey ?? '']);
+    }
+  }, [selectedPinKey, mapLoaded]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -535,6 +649,13 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     flownToCommandBaseRef.current = true;
     map.flyTo({ center: [commandBase.lng, commandBase.lat], zoom: 13, duration: 1200 });
   }, [commandBase, mapLoaded]);
+
+  // Compact: the mode bar and ☰ menu replace Draw's own polygon/trash
+  // buttons (too small for touch, and trash would bypass the mode bar).
+  useEffect(() => {
+    const group = containerRef.current?.querySelector('.mapbox-gl-draw_polygon')?.parentElement;
+    if (group) group.style.display = compact ? 'none' : '';
+  }, [compact, mapLoaded]);
 
   return <div ref={containerRef} style={{ flex: 1, height: '100%' }} />;
 });

@@ -44,16 +44,19 @@ export function SearchRow({ search, onOpen }) {
 
   return (
     <div onClick={onOpen} style={{
-      display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px',
+      display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, padding: '12px 16px',
       border: '1px solid #e5e7eb', borderRadius: 10, marginBottom: 10, cursor: 'pointer',
     }}>
-      <div style={{ flex: 1 }}>
-        <div style={{ fontWeight: 700 }}>{search.name}</div>
+      {/* Wraps on phones: name/date take the first line, status + actions
+          drop to the next instead of overflowing sideways. */}
+      <div style={{ flex: '1 1 180px', minWidth: 0 }}>
+        <div style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>{search.name}</div>
         <div style={{ fontSize: 12, color: '#6b7280' }}>
           {search.date}
           {search.code && <span style={{ fontFamily: 'monospace', marginLeft: 8 }}>· Bind: {search.code}</span>}
         </div>
       </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
       <StatusPill status={search.status} />
       {search.inviteLink && (
         <button onClick={handleCopyInvite} style={{ background: '#334155', padding: '4px 10px', fontSize: 12 }}>
@@ -73,6 +76,7 @@ export function SearchRow({ search, onOpen }) {
       <button onClick={handleDelete} disabled={deleting} style={{ background: 'transparent', color: '#7f1d1d', padding: '4px 10px', fontSize: 12 }}>
         {deleting ? 'Deleting…' : 'Delete'}
       </button>
+      </div>
     </div>
   );
 }

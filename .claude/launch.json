@@ -3,8 +3,15 @@
   "configurations": [
     {
       "name": "command-center",
-      "url": "http://localhost:5173",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--prefix", "command-center"],
       "port": 5173
+    },
+    {
+      "name": "searcher-app",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--prefix", "searcher-app"],
+      "port": 5174
     }
   ]
 }

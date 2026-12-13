@@ -25,7 +25,10 @@ export default function App() {
     else location.hash = '#/';
   }, [view, searchId]);
 
-  useEffect(() => watchVolunteers(setVolunteers), []);
+  // volunteers reads require auth (firestore.rules). Starting the listener
+  // before sign-in resolves gets permission-denied, which kills the listener
+  // for good — names then never load and every zone/find shows a raw id.
+  useEffect(() => (user ? watchVolunteers(setVolunteers) : undefined), [user]);
 
   if (user === undefined) return <p style={{ padding: 24 }}>Loading…</p>;
   if (!user) return <LoginPage />;
