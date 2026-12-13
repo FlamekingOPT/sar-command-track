@@ -596,9 +596,10 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             {ZONE_TEST && zoneMethod === 'cells' && (
               <select
                 value={zoneShape} onChange={e => setZoneShape(e.target.value)}
-                title="Test version only. Square zones: straight cuts along the street grid; a diagonal main road can end up inside zones. Follow main roads: borders hold to main roads; zones can interlock."
+                title="Test version only. Main-road blocks: each area between main roads gets whole zones. Straight cuts only: square zones along the street grid; main roads can end up inside zones. Follow main roads: borders hold to main roads; zones can interlock."
                 style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
-                <option value="square">Shape: square zones</option>
+                <option value="square">Shape: main-road blocks</option>
+                <option value="grid">Shape: straight cuts only</option>
                 <option value="roads">Shape: follow main roads</option>
               </select>
             )}
