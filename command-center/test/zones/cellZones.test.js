@@ -223,16 +223,35 @@ describe('cellZones', () => {
     it('holds main roads as hard as the allowed workload spread permits', () => {
       const tight = cellZones(square, 12, { streetLines: withRoad, mainRoads: 1.01 });
       const loose = cellZones(square, 12, { streetLines: withRoad, mainRoads: 3 });
-      // A generous limit is met by the strongest setting, first try.
-      expect(loose.stats.mainRoadProfile).toBe('grid');
-      expect(loose.stats.profilesTried).toBe(1);
+      // A generous limit is met by the strongest settings: main-road blocks,
+      // checked against the first straight-cut setting (two runs).
+      expect(['blocks', 'grid']).toContain(loose.stats.mainRoadProfile);
+      expect(loose.stats.profilesTried).toBe(2);
       expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
       // An impossible limit tries every setting and returns the most even result.
-      expect(tight.stats.profilesTried).toBe(8);
+      expect(tight.stats.profilesTried).toBe(10);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
       // The default limit is 1.7.
       expect(cellZones(square, 12, { streetLines: withRoad }).stats.maxSpreadAllowed).toBe(1.7);
+    });
+
+    it('main-road blocks: every area between main roads gets whole zones', () => {
+      // A second main road, across the first: four blocks of unequal size.
+      // (Allowed spread 3: the smallest block is one zone of 1.5 fair loads.)
+      const crossLat = S + (N - S) * 0.5625;
+      // Both run on past the edge of the search area, as real roads do.
+      const cross = turf.lineString([[W - 0.01, crossLat], [E + 0.01, crossLat]], { major: true });
+      const through = turf.lineString([[roadLng, S - 0.01], [roadLng, N + 0.01]], { major: true });
+      const run = cellZones(square, 8, { streetLines: [...streets, through, cross], onlyProfile: 'blocks', mainRoads: 3 });
+      expect(run.stats.mainRoadProfile).toBe('blocks');
+      expect(run.stats.mainRoadBlocks).toBe(4);
+      expect(run.zones).toHaveLength(8);
+      expect(run.stats.majorInsideM).toBeLessThan(300); // of 4 km of main road
+      expect(run.stats.effortSpread).toBeLessThanOrEqual(3);
+      const covered = run.zones.reduce((sum, z) => sum + turf.area(z), 0);
+      expect(covered / turf.area(square)).toBeGreaterThan(0.999);
+      expect(overlapArea(run.zones) / turf.area(square)).toBeLessThan(1e-6);
     });
 
     it("shape 'roads' skips the straight-cut method and still covers the area", () => {

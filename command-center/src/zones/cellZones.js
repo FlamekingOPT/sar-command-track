@@ -89,6 +89,12 @@ export const MAIN_ROAD_PROFILES = [
   // trade: whether blocks may be traded between zones afterwards to even the
   // load — that leaves steps in the borders, so the first two go without, and
   // the third trades only until the allowed spread is reached.
+  // Main-road blocks first (roadBlocks): every area enclosed by main roads
+  // gets a whole number of zones, so no zone has to cross one. Review
+  // 2026-12-13: with straight cuts alone 71 of 100 zones had a main road
+  // running through them ("still crossing major streets", zone note 4).
+  { name: 'blocks', method: 'blocks', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
+  { name: 'blocks-even', method: 'blocks', bandShare: 0.72, cutUneven: 1.06, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'grid', method: 'grid', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
   { name: 'grid-even', method: 'grid', cutUneven: 1.05, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'grid-traded', method: 'grid', cutUneven: 1.05, trade: 'to-limit', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
@@ -233,18 +239,31 @@ export function cellZones(boundary, zoneCount, options = {}) {
   if (mainRoads === 'off') return finish(buildZones(boundary, zoneCount, options, NO_MAIN_ROADS));
   const maxSpread = typeof mainRoads === 'number' ? mainRoads : mainRoads === 'strict' ? 2 : DEFAULT_MAX_SPREAD;
   // Without street snapping there is nothing to trade off: one gentle run.
-  const profiles = !snapToStreets ? MAIN_ROAD_PROFILES.slice(-1)
-    : shape === 'roads' ? MAIN_ROAD_PROFILES.filter(p => p.method !== 'grid') : MAIN_ROAD_PROFILES;
-  let best = null;
+  // `onlyProfile` (zone lab): run just the named setting, whatever spread it gives.
+  const profiles = options.onlyProfile ? MAIN_ROAD_PROFILES.filter(p => p.name === options.onlyProfile)
+    : !snapToStreets ? MAIN_ROAD_PROFILES.slice(-1)
+    : shape === 'roads' ? MAIN_ROAD_PROFILES.filter(p => !p.method) : MAIN_ROAD_PROFILES;
+  // The first setting whose zones come out within the spread wins — except
+  // that main-road blocks are checked against the first of the other
+  // settings that also holds, and the one leaving less main road inside
+  // zones is kept (blocks lose where freeways already cut the area up).
+  let best = null, byBlocks = null, tried = 0;
   for (let t = 0; t < profiles.length; t++) {
+    if (byBlocks && profiles[t].method === 'blocks') continue;
     const run = buildZones(boundary, zoneCount, options, { ...profiles[t], maxSpread });
+    tried++;
     run.stats.mainRoadProfile = profiles[t].name;
-    run.stats.profilesTried = t + 1;
     run.stats.maxSpreadAllowed = maxSpread;
-    if (run.stats.effortSpread <= maxSpread) return finish(run);
+    if (run.stats.effortSpread <= maxSpread) {
+      if (profiles[t].method === 'blocks') { byBlocks = run; continue; }
+      best = byBlocks && byBlocks.stats.majorInsideM <= run.stats.majorInsideM ? byBlocks : run;
+      best.stats.profilesTried = tried;
+      return finish(best);
+    }
     if (!best || run.stats.effortSpread < best.stats.effortSpread) best = run;
   }
-  best.stats.profilesTried = profiles.length;
+  if (byBlocks) best = byBlocks;
+  best.stats.profilesTried = tried;
   return finish(best);
 }
 
@@ -457,6 +476,7 @@ function buildZones(boundary, zoneCount, {
     }
   }
 
+  const majorLinkAll = majorLink.slice(); // for the scorecard: roadBlocks may stop counting some
   // ---- 4. compartments ----------------------------------------------------
   const comp = new Int32Array(n).fill(-1);
   let compCount = 0;
@@ -521,18 +541,30 @@ function buildZones(boundary, zoneCount, {
   // ---- 5. balanced clustering per compartment -----------------------------
   let zoneTotal = 0;
   const zoneTarget = []; // fair effort share of each zone within its compartment
+  const blockStats = { blocks: 0, merged: 0 };
   compList.forEach((list, ci) => {
     const k = Math.min(alloc[ci], list.length);
-    const targets = new Array(k).fill(compEffort[ci] / k);
+    let targets = new Array(k).fill(compEffort[ci] / k);
+    const gridCtx = { nb, blocked, streetLink, majorLink, segs: snapSegs, cellArea, uneven: profile.cutUneven };
+    let byBlocks = null;
+    if (k > 1 && profile.method === 'blocks' && snapToStreets && snapSegs.length) {
+      byBlocks = roadBlocks(list, cells, k, gridCtx, { spread: profile.maxSpread, bandShare: profile.bandShare });
+      targets = byBlocks.targets;
+      blockStats.blocks += byBlocks.blocks; blockStats.merged += byBlocks.merged;
+    }
     zoneTarget.push(...targets);
     const labels = k <= 1 ? new Int32Array(list.length)
+      : byBlocks ? byBlocks.labels
       : profile.method === 'grid' && snapToStreets && snapSegs.length
-        ? gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs: snapSegs, cellArea, uneven: profile.cutUneven })
+        ? gridCuts(list, cells, k, gridCtx)
         : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: profile.toll });
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
-    zoneTotal += k;
+    zoneTotal += targets.length;
   });
   repairContiguity(cells, nb, blocked);
+  // Zones cut inside one block share its load evenly again (a straight cut
+  // through an L-shaped block leaves pieces that repairContiguity moved).
+  if (blockStats.blocks && evenOutCells(cells, nb, blocked, majorLink, zoneTarget)) repairContiguity(cells, nb, blocked);
   let refineMoves = 0;
   if (snapToStreets && snapSegs.length) {
     refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget);
@@ -778,7 +810,7 @@ function buildZones(boundary, zoneCount, {
   for (let i = 0; i < n; i++) {
     for (let d = 0; d < 3; d++) {
       const j = nb[i * 6 + d];
-      if (j < 0 || !majorLink[i * 6 + d] || best.cellZone[i] !== best.cellZone[j]) continue;
+      if (j < 0 || !majorLinkAll[i * 6 + d] || best.cellZone[i] !== best.cellZone[j]) continue;
       majorIn.set(best.cellZone[i], (majorIn.get(best.cellZone[i]) ?? 0) + R);
     }
   }
@@ -796,6 +828,8 @@ function buildZones(boundary, zoneCount, {
       leftoversHandedOver: tidy.leftovers,
       sliversHandedOver: tidy.slivers,
       bordersStraightened: tidy.straightened ?? 0,
+      mainRoadBlocks: blockStats.blocks,
+      mainRoadBlocksMerged: blockStats.merged,
       thinStripsHandedOver: 0,
       majorInsideM: Math.round([...majorIn.values()].reduce((t, v) => t + v, 0)),
       zonesCutByMajor: [...majorIn.values()].filter(v => v >= 150).length,
@@ -2009,6 +2043,185 @@ function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs, ce
   };
   cut(list, k);
   return Int32Array.from(list, i => labelOf.get(i));
+}
+
+// Zones by main-road blocks. The cells are first split into blocks: areas no
+// main road (or barrier) runs through. Each block gets a whole number of
+// zones, and a block of several zones is cut up by gridCuts — so zone borders
+// follow the main roads themselves, bends and diagonals included, instead of
+// a straight line near them. A block can only be given whole zones, so its
+// zones come out lighter or heavier than a fair load; `spread` (heaviest ÷
+// lightest allowed) says how far that may go. A block that fits no whole
+// number of zones within that — too small for one zone, or between one and
+// two — is joined to a neighbouring block, and the pair is cut up together.
+// Returns { labels (zone index per cell of `list`), targets (load per zone),
+// blocks, merged }.
+const BLOCK_BAND_SHARE = 0.82; // share of the allowed spread used here; the rest is left for the border work after
+const BLOCK_THIN = 0.42;       // blocks narrower than this × the side of a square zone are shared out among their neighbours
+const BLOCK_EDGE_SHARE = 0.3;  // …when at least this share of their outline is the edge of the search area
+const BLOCK_TINY = 0.25;       // blocks below this share of a fair load (medians, road triangles) are joined first
+function roadBlocks(list, cells, k, ctx, { spread = DEFAULT_MAX_SPREAD, bandShare = BLOCK_BAND_SHARE } = {}) {
+  // ctx.majorLink is changed: main roads beside a shared-out strip stop counting (below).
+  const { nb, blocked, majorLink } = ctx;
+  const blockOf = new Int32Array(cells.length).fill(-2);
+  for (const i of list) blockOf[i] = -1;
+  const blocks = []; // { effort, members } — or null once merged away
+  for (const s of list) {
+    if (blockOf[s] !== -1) continue;
+    const id = blocks.length;
+    const info = { effort: 0, members: [] };
+    const stack = [s];
+    blockOf[s] = id;
+    while (stack.length) {
+      const i = stack.pop();
+      info.members.push(i);
+      info.effort += cells[i].effort;
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0 || blockOf[j] !== -1 || majorLink[i * 6 + d] || blocked[i * 6 + d]) continue;
+        blockOf[j] = id;
+        stack.push(j);
+      }
+    }
+    blocks.push(info);
+  }
+  const found = blocks.length;
+  const total = blocks.reduce((t, b) => t + b.effort, 0);
+  const fair = total / k;
+  const contactsOf = id => {
+    const contact = new Map();
+    for (const i of blocks[id].members) {
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j >= 0 && blockOf[j] >= 0 && blockOf[j] !== id) contact.set(blockOf[j], (contact.get(blockOf[j]) ?? 0) + 1);
+      }
+    }
+    return contact;
+  };
+  let merged = 0;
+  const join = (id, into) => {
+    for (const i of blocks[id].members) { blockOf[i] = into; blocks[into].members.push(i); }
+    blocks[into].effort += blocks[id].effort;
+    blocks[id] = null;
+    merged++;
+  };
+  // Strips: a block too narrow for a square zone, left by a main road running
+  // just inside the edge of the search area, is shared out, cell by cell,
+  // among the blocks beside it —
+  // otherwise it becomes a zone many times longer than wide. The main road
+  // beside it stops counting as one, so later steps do not cut along it again.
+  const side = Math.sqrt(list.length / k); // side of a square zone, in cells
+  let dissolved = 0;
+  const bySize = blocks.map((b, id) => id).sort((a, b) => blocks[a].members.length - blocks[b].members.length || a - b);
+  for (const id of bySize) {
+    const b = blocks[id];
+    if (b.members.length === list.length) continue;
+    // Width, in cells, of the rectangle with this block's area and outline length.
+    let rim = 0, outer = 0; // cells on the block's outline; those of them on the edge of the search area
+    for (const i of b.members) {
+      let onRim = false, onEdge = false;
+      for (let d = 0; d < 6; d++) { const j = nb[i * 6 + d]; if (j < 0 || blockOf[j] === -2) onEdge = true; else if (blockOf[j] !== id) onRim = true; }
+      if (onRim || onEdge) rim++;
+      if (onEdge) outer++;
+    }
+    const around = rim + 4;
+    const under = (around * around) / 4 - 4 * b.members.length;
+    if (under <= 0 || (around / 2 - Math.sqrt(under)) / 2 >= BLOCK_THIN * side) continue;
+    // Only strips along the edge of the search area: there is no better place
+    // for them. A strip between two main roads stays a block (a zone of its
+    // own, or joined whole to one neighbour below) so only one road is crossed.
+    if (outer < BLOCK_EDGE_SHARE * rim && b.effort >= BLOCK_TINY * fair) continue;
+    // Each cell goes to the block it is nearest to, working inwards from the neighbours.
+    let front = [];
+    for (const i of b.members) {
+      const contact = new Map();
+      for (let d = 0; d < 6; d++) { const j = nb[i * 6 + d]; if (j >= 0 && blockOf[j] >= 0 && blockOf[j] !== id) contact.set(blockOf[j], (contact.get(blockOf[j]) ?? 0) + 1); }
+      if (contact.size) front.push([i, [...contact.entries()].sort((x, y) => y[1] - x[1] || x[0] - y[0])[0][0]]);
+    }
+    if (!front.length) continue;
+    const taken = new Map(front);
+    while (front.length) {
+      const nextFront = [];
+      for (const [i, into] of front) for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j >= 0 && blockOf[j] === id && !taken.has(j)) { taken.set(j, into); nextFront.push([j, into]); }
+      }
+      front = nextFront;
+    }
+    if (taken.size < b.members.length) continue;
+    for (const i of b.members) for (let d = 0; d < 6; d++) { const j = nb[i * 6 + d]; if (j >= 0) { majorLink[i * 6 + d] = 0; majorLink[j * 6 + ((d + 3) % 6)] = 0; } }
+    for (const [i, into] of taken) { blockOf[i] = into; blocks[into].members.push(i); blocks[into].effort += cells[i].effort; }
+    blocks[id] = null;
+    dissolved++;
+  }
+  const cutMajor = majorLink.slice(); // what gridCuts sees: main roads inside a joined block still attract its cuts
+  // Medians between carriageways and other scraps: joined to the block they touch most.
+  for (let id = 0; id < blocks.length; id++) {
+    if (!blocks[id] || blocks[id].effort >= BLOCK_TINY * fair) continue;
+    const best = [...contactsOf(id).entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
+    if (best) join(id, best[0]);
+  }
+  // Zones per block: the nearest whole number, then nudged until they add up
+  // to k — an extra zone where zones are heaviest, one fewer where lightest.
+  const allot = live => {
+    const zonesIn = live.map(b => Math.min(b.members.length, Math.max(1, Math.round(b.effort / fair))));
+    let sum = zonesIn.reduce((t, m) => t + m, 0);
+    while (sum !== k) {
+      const dir = sum < k ? 1 : -1;
+      let pick = -1, pickLoad = 0;
+      for (let bi = 0; bi < live.length; bi++) {
+        const m = zonesIn[bi] + dir;
+        if (m < 1 || m > live[bi].members.length) continue;
+        const load = live[bi].effort / m; // per zone, after the change
+        if (pick < 0 || (dir > 0 ? load > pickLoad : load < pickLoad)) { pick = bi; pickLoad = load; }
+      }
+      if (pick < 0) break;
+      zonesIn[pick] += dir;
+      sum += dir;
+    }
+    return zonesIn;
+  };
+  // While the heaviest zones ÷ the lightest come out over the spread allowed,
+  // the block furthest from a fair load joins a neighbour — the one that
+  // leaves the pair nearest a whole number of zones — and zones are dealt out again.
+  const ratio = Math.max(1.05, spread * bandShare);
+  let live, zonesIn;
+  for (let guard = 0; guard <= found; guard++) {
+    live = blocks.filter(Boolean);
+    zonesIn = allot(live);
+    const loads = live.map((b, bi) => b.effort / fair / zonesIn[bi]);
+    if (Math.max(...loads) / Math.min(...loads) <= ratio) break;
+    const ids = blocks.map((b, id) => id).filter(id => blocks[id]);
+    const order = ids.map((id, bi) => ({ id, off: Math.abs(Math.log(loads[bi])) })).sort((a, b) => b.off - a.off || a.id - b.id);
+    let joined = false;
+    for (const { id } of order) {
+      const options = [...contactsOf(id).entries()].map(([other, links]) => {
+        const load = (blocks[id].effort + blocks[other].effort) / fair;
+        const m = Math.max(1, Math.round(load));
+        return { other, links, off: Math.abs(Math.log(load / m)) };
+      }).sort((a, b) => (a.off - b.off) - 0.002 * (a.links - b.links) || a.other - b.other);
+      if (!options.length) continue;
+      join(id, options[0].other);
+      joined = true;
+      break;
+    }
+    if (!joined) break;
+  }
+  const labelOf = new Map();
+  const targets = [];
+  live.forEach((b, bi) => {
+    const m = zonesIn[bi];
+    const labels = m <= 1 ? null : gridCuts(b.members, cells, m, { ...ctx, majorLink: cutMajor });
+    const base = targets.length;
+    let used = 1;
+    b.members.forEach((i, at) => { const l = labels ? labels[at] : 0; if (l + 1 > used) used = l + 1; labelOf.set(i, base + l); });
+    for (let z = 0; z < used; z++) targets.push(b.effort / used);
+  });
+  // A main road inside a block that was joined across it is crossed whatever
+  // happens: from here on it counts as an ordinary street, so the zones on
+  // either side can still be evened out and tidied across it.
+  for (const i of list) for (let d = 0; d < 6; d++) { const j = nb[i * 6 + d]; if (j >= 0 && blockOf[j] === blockOf[i]) majorLink[i * 6 + d] = 0; }
+  return { labels: Int32Array.from(list, i => labelOf.get(i)), targets, blocks: found, merged: merged + dissolved };
 }
 
 // The direction most streets run in, as an angle in [0, π/2) (streets at
