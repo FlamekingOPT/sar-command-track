@@ -4,6 +4,7 @@ import MapboxDraw from '@mapbox/mapbox-gl-draw';
 import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
 import * as turf from '@turf/turf';
 import { pinKey } from '../pins/pinLedger';
+import { canFinishPolygon } from './drawHelpers';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
 import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
@@ -15,7 +16,7 @@ const STATUS_COLORS = {
   in_progress: '#f59e0b', searched: '#22c55e', needs_re_search: '#ef4444',
 };
 
-export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null }, ref) {
+export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null, compact = false, onDrawCanFinishChange, onBoundarySelect }, ref) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const drawRef = useRef(null);
@@ -24,6 +25,10 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   const pinDropModeRef = useRef(pinDropMode);
   const onPinDropRef = useRef(onPinDrop);
   const onPinSelectRef = useRef(onPinSelect);
+  const onDrawCanFinishChangeRef = useRef(onDrawCanFinishChange);
+  const onBoundarySelectRef = useRef(onBoundarySelect);
+  useEffect(() => { onDrawCanFinishChangeRef.current = onDrawCanFinishChange; }, [onDrawCanFinishChange]);
+  useEffect(() => { onBoundarySelectRef.current = onBoundarySelect; }, [onBoundarySelect]);
   useEffect(() => { pinDropModeRef.current = pinDropMode; }, [pinDropMode]);
   useEffect(() => { onPinDropRef.current = onPinDrop; }, [onPinDrop]);
   useEffect(() => { onPinSelectRef.current = onPinSelect; }, [onPinSelect]);
@@ -208,6 +213,25 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         else onBoundaryEditedRef.current?.({ id, geometry: f.geometry });
       }
     });
+    // Touch drawing (compact mode bar): report whether the in-progress
+    // polygon has enough points for Finish. The shape being drawn is the
+    // newest feature in Draw while in draw_polygon.
+    let lastCanFinish = null;
+    const reportCanFinish = () => {
+      let can = false;
+      if (draw.getMode() === 'draw_polygon') {
+        const all = draw.getAll().features;
+        can = canFinishPolygon(all[all.length - 1]?.geometry?.coordinates?.[0]);
+      }
+      if (can !== lastCanFinish) { lastCanFinish = can; onDrawCanFinishChangeRef.current?.(can); }
+    };
+    map.on('draw.render', reportCanFinish);
+    map.on('draw.modechange', reportCanFinish);
+    map.on('draw.selectionchange', e => {
+      if (zoneEditIdRef.current) return; // the zone under reshape isn't a boundary
+      onBoundarySelectRef.current?.(e.features?.[0] ? String(e.features[0].id) : null);
+    });
+
     map.on('draw.delete', e => {
       for (const f of e.features) {
         const id = String(f.id);
@@ -286,17 +310,38 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // bottomInset: px hidden behind the compact bottom sheet, so the target
+  // lands in the visible part of the map rather than under the sheet.
   useImperativeHandle(ref, () => ({
-    flyToZone(zone) {
+    flyToZone(zone, { bottomInset = 0 } = {}) {
       const map = mapRef.current;
       if (!map || !zone?.polygon) return;
       const [minX, minY, maxX, maxY] = turf.bbox(zone.polygon);
-      map.fitBounds([[minX, minY], [maxX, maxY]], { padding: 120, maxZoom: 18, duration: 800 });
+      const pad = Math.min(120, Math.floor(map.getContainer().clientWidth / 6));
+      map.fitBounds([[minX, minY], [maxX, maxY]], {
+        padding: { top: pad, left: pad, right: pad, bottom: pad + bottomInset }, maxZoom: 18, duration: 800,
+      });
     },
-    flyToPoint({ lat, lng }) {
+    flyToPoint({ lat, lng }, { bottomInset = 0 } = {}) {
       const map = mapRef.current;
       if (!map || typeof lat !== 'number' || typeof lng !== 'number') return;
-      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800 });
+      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800, padding: { top: 0, left: 0, right: 0, bottom: bottomInset } });
+    },
+    // Compact mode bar: Finish keeps every tapped point — on touch, Draw
+    // keeps a follow vertex at the last tap, which is what onStop removes.
+    finishDrawing() {
+      const draw = drawRef.current;
+      if (draw?.getMode() === 'draw_polygon') draw.changeMode('simple_select');
+    },
+    cancelDrawing() {
+      const draw = drawRef.current;
+      if (draw?.getMode() === 'draw_polygon') draw.trash(); // deletes the in-progress shape silently
+    },
+    // Deletes the boundary selected in Draw through the normal draw.delete
+    // path, so onBoundaryDeleted's confirm rules apply.
+    deleteSelectedBoundary() {
+      const draw = drawRef.current;
+      if (draw && draw.getMode() === 'simple_select' && draw.getSelectedIds().length) draw.trash();
     },
   }), []);
 
@@ -457,6 +502,13 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     flownToCommandBaseRef.current = true;
     map.flyTo({ center: [commandBase.lng, commandBase.lat], zoom: 13, duration: 1200 });
   }, [commandBase, mapLoaded]);
+
+  // Compact: the mode bar and ☰ menu replace Draw's own polygon/trash
+  // buttons (too small for touch, and trash would bypass the mode bar).
+  useEffect(() => {
+    const group = containerRef.current?.querySelector('.mapbox-gl-draw_polygon')?.parentElement;
+    if (group) group.style.display = compact ? 'none' : '';
+  }, [compact, mapLoaded]);
 
   return <div ref={containerRef} style={{ flex: 1, height: '100%' }} />;
 });
