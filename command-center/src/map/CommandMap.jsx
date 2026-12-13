@@ -239,6 +239,9 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
 
     map.on('click', 'zones-fill', e => {
       if (pinDropModeRef.current) return; // dropping a pin takes priority over zone selection
+      // A pin sits on top of a zone; the click belongs to the pin (its own
+      // handler selects it), not to the zone underneath as well.
+      if (map.queryRenderedFeatures(e.point, { layers: ['command-pins-dot', 'live-markers-dot'] }).length) return;
       const hit = e.features?.[0];
       if (hit) onZoneClickRef.current?.(hit.properties.id);
     });
