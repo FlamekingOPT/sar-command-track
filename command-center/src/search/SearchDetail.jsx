@@ -35,6 +35,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [generateNotice, setGenerateNotice] = useState('');
   // TEST VERSION: how hard the cell generator holds zone borders to main roads.
   const [mainRoads, setMainRoads] = useState('balanced');
+  const [zoneShape, setZoneShape] = useState('square');
   const [generatingZones, setGeneratingZones] = useState(false);
   const [generatingStatus, setGeneratingStatus] = useState('');
   const [generateError, setGenerateError] = useState('');
@@ -334,6 +335,14 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     if (hasZones) await deleteZonesForBoundary(searchId, DAY_ID, boundaryId);
   }
 
+  // Test version only: lets the lab copy the exact boundaries and zones of a
+  // test search (read from the browser console as window.__zoneTest).
+  useEffect(() => {
+    if (!ZONE_TEST) return undefined;
+    window.__zoneTest = { boundaries, zones, generateNotice };
+    return () => { delete window.__zoneTest; };
+  }, [boundaries, zones, generateNotice]);
+
   async function handleGenerateZones() {
     if (!boundaries.length) return;
     setGeneratingZones(true);
@@ -376,7 +385,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           setGeneratingStatus('Building zones…');
           await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
           const started = performance.now();
-          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells', mainRoads });
+          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells', mainRoads, shape: zoneShape });
           for (const z of made) {
             // A zone in several pieces is saved as one zone per piece, so
             // every stored zone stays a plain Polygon like the grid's.
@@ -586,11 +595,20 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             )}
             {ZONE_TEST && zoneMethod === 'cells' && (
               <select
+                value={zoneShape} onChange={e => setZoneShape(e.target.value)}
+                title="Test version only. Square zones: straight cuts along the street grid; a diagonal main road can end up inside zones. Follow main roads: borders hold to main roads; zones can interlock."
+                style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
+                <option value="square">Shape: square zones</option>
+                <option value="roads">Shape: follow main roads</option>
+              </select>
+            )}
+            {ZONE_TEST && zoneMethod === 'cells' && (
+              <select
                 value={mainRoads} onChange={e => setMainRoads(e.target.value)}
                 title="Test version only: how uneven zone workloads may get in exchange for keeping zone borders on main roads. The generator holds main roads as hard as it can within this limit."
                 style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
-                <option value="balanced">Main roads: uneven up to 1.5×</option>
-                <option value="strict">Main roads: uneven up to 2×</option>
+                <option value="balanced">Uneven up to 1.5×</option>
+                <option value="strict">Uneven up to 2×</option>
                 <option value="off">Main roads: ignore</option>
               </select>
             )}
@@ -698,7 +716,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
               notes={zoneNotes}
               snapshot={{
                 searchId, searchName, dayId: DAY_ID, zones, boundaries,
-                zoneCountRequested: zoneCount, zoneMethod, mainRoads,
+                zoneCountRequested: zoneCount, zoneMethod, mainRoads, zoneShape,
                 generatorInfo: generatorInfoFromNotice(generateNotice),
               }}
               drawType={noteDrawType}

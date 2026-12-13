@@ -84,6 +84,14 @@ const MAJOR_TOLL_STEPS = [1, 0.6, 0.35, 0.2];
 //   straighten — when two interlocking zones are split again by a straight
 //               line (straightenPairs), both stay inside this band
 export const MAIN_ROAD_PROFILES = [
+  // Straight cuts along the street grid (gridCuts) instead of grouping cells
+  // around centres. cutUneven: how uneven one cut may leave its two sides.
+  // trade: whether blocks may be traded between zones afterwards to even the
+  // load — that leaves steps in the borders, so the first two go without, and
+  // the third trades only until the allowed spread is reached.
+  { name: 'grid', method: 'grid', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
+  { name: 'grid-even', method: 'grid', cutUneven: 1.05, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
+  { name: 'grid-traded', method: 'grid', cutUneven: 1.05, trade: 'to-limit', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'hard', toll: 2.5, tolerance: 0.25, leftover: 0.5, low: 0.7, high: 1.3, straighten: [0.85, 1.15] },
   { name: 'firm', toll: 2.5, tolerance: 0.2, leftover: 0.4, low: 0.75, high: 1.25, straighten: [0.85, 1.15] },
   { name: 'medium', toll: 2.5, tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
@@ -202,7 +210,10 @@ function allocate(total, weights) {
 // lightest) allowed in exchange for keeping borders on main roads: a number,
 // 'balanced' (1.5), 'strict' (2) or 'off' (main roads ignored).
 export function cellZones(boundary, zoneCount, options = {}) {
-  const { mainRoads = 'balanced', snapToStreets = true } = options;
+  // `shape`: 'square' tries straight cuts along the street grid first (square
+  // zones, but a diagonal main road can end up inside zones); 'roads' groups
+  // blocks around centres and holds borders to main roads (zones can interlock).
+  const { mainRoads = 'balanced', snapToStreets = true, shape = 'square' } = options;
   // Last step, on the outlines: strips narrower than a block (too thin for
   // the cell grid to see) go to the zone they run alongside — never across
   // a barrier or a main road.
@@ -220,10 +231,11 @@ export function cellZones(boundary, zoneCount, options = {}) {
   if (mainRoads === 'off') return finish(buildZones(boundary, zoneCount, options, NO_MAIN_ROADS));
   const maxSpread = typeof mainRoads === 'number' ? mainRoads : mainRoads === 'strict' ? 2 : DEFAULT_MAX_SPREAD;
   // Without street snapping there is nothing to trade off: one gentle run.
-  const profiles = snapToStreets ? MAIN_ROAD_PROFILES : MAIN_ROAD_PROFILES.slice(-1);
+  const profiles = !snapToStreets ? MAIN_ROAD_PROFILES.slice(-1)
+    : shape === 'roads' ? MAIN_ROAD_PROFILES.filter(p => p.method !== 'grid') : MAIN_ROAD_PROFILES;
   let best = null;
   for (let t = 0; t < profiles.length; t++) {
-    const run = buildZones(boundary, zoneCount, options, profiles[t]);
+    const run = buildZones(boundary, zoneCount, options, { ...profiles[t], maxSpread });
     run.stats.mainRoadProfile = profiles[t].name;
     run.stats.profilesTried = t + 1;
     run.stats.maxSpreadAllowed = maxSpread;
@@ -511,7 +523,10 @@ function buildZones(boundary, zoneCount, {
     const k = Math.min(alloc[ci], list.length);
     const targets = new Array(k).fill(compEffort[ci] / k);
     zoneTarget.push(...targets);
-    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: profile.toll });
+    const labels = k <= 1 ? new Int32Array(list.length)
+      : profile.method === 'grid' && snapToStreets && snapSegs.length
+        ? gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs: snapSegs, cellArea, uneven: profile.cutUneven })
+        : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: profile.toll });
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
@@ -685,7 +700,8 @@ function buildZones(boundary, zoneCount, {
     // Several pairs of zones trade at once until a round goes wrong; after
     // that one pair at a time, so a bad trade is not blamed on good ones.
     let single = false;
-    while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && spreadOf(best.effort) > BALANCE_GOOD_ENOUGH) {
+    while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && profile.trade !== 'never'
+      && spreadOf(best.effort) > (profile.trade === 'to-limit' ? 0.97 * profile.maxSpread : BALANCE_GOOD_ENOUGH)) {
       const effortOf = new Map(cur.ids.map((id, zi) => [id, cur.effort[zi]]));
       const fair = cur.effort.reduce((t, e) => t + e, 0) / cur.effort.length;
       const size = new Map();
@@ -1909,6 +1925,88 @@ function zoneLoads(cells, zoneCount) {
   const load = new Float64Array(zoneCount);
   for (const c of cells) load[c.zone] += c.effort;
   return load;
+}
+
+// Zones by straight cuts (zone notes 2026-12-13: "why is this shaped like
+// this instead of keeping square/polygon"). The cells are cut in two by one
+// straight line along or across the street grid, and each part is cut again
+// until every part is one zone. A cut is placed where it costs least — on a
+// street, on a main road for preference, across the short way — among the
+// places that leave both parts a whole number of zones of nearly fair size.
+// On a street grid every zone comes out a rectangle bounded by through
+// streets. Returns a zone index (0..k-1) per cell of `list`.
+const GRID_THIN = 0.6; // a part narrower than this × the side of a square zone makes strips
+function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs, cellArea, uneven: maxUneven = 1.12 }) {
+  const linkCost = (i, d) => (majorLink[i * 6 + d] || blocked[i * 6 + d] ? MAJOR_BORDER_COST : streetLink[i * 6 + d] ? STREET_BORDER_COST : 1);
+  // The street grid can turn from one neighbourhood to the next: each part
+  // is cut along the streets inside its own extent.
+  const dirsFor = part => {
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (const i of part) { const c = cells[i]; if (c.x < x0) x0 = c.x; if (c.x > x1) x1 = c.x; if (c.y < y0) y0 = c.y; if (c.y > y1) y1 = c.y; }
+    const inside = segs.filter(g => { const mx = (g[0] + g[2]) / 2, my = (g[1] + g[3]) / 2; return mx >= x0 && mx <= x1 && my >= y0 && my <= y1; });
+    const angle = streetGridAngle(inside.length >= 8 ? inside : segs);
+    return [angle, angle + Math.PI / 2].map(a => [Math.cos(a), Math.sin(a)]);
+  };
+  const labelOf = new Map();
+  const side = new Int8Array(cells.length); // scratch: 0 outside this part, 1 low side, 2 high side
+  let next = 0;
+  const cut = (part, zonesHere) => {
+    if (zonesHere <= 1 || part.length < 2) { for (const i of part) labelOf.set(i, next); next++; return; }
+    const total = part.reduce((t, i) => t + cells[i].effort, 0);
+    const dirs = dirsFor(part);
+    let best = null;
+    for (const [ux, uy] of dirs) {
+      const proj = i => cells[i].x * ux + cells[i].y * uy;
+      const sorted = part.slice().sort((a, b) => proj(a) - proj(b) || a - b);
+      const start = proj(sorted[0]), end = proj(sorted[sorted.length - 1]);
+      for (const i of part) side[i] = 2;
+      let cost = 0, low = 0, links = 0, walls = 0;
+      for (let m = 0; m < sorted.length - 1; m++) {
+        const i = sorted[m];
+        for (let d = 0; d < 6; d++) {
+          const j = nb[i * 6 + d];
+          if (j < 0 || !side[j]) continue;
+          const sign = side[j] === 2 ? 1 : -1;
+          cost += sign * linkCost(i, d);
+          links += sign;
+          if (majorLink[i * 6 + d] || blocked[i * 6 + d]) walls += sign;
+        }
+        side[i] = 1;
+        low += cells[i].effort;
+        if (proj(sorted[m + 1]) - proj(i) < 1e-6) continue; // only between rows
+        const kLow = Math.min(zonesHere - 1, Math.max(1, Math.round((low / total) * zonesHere)));
+        if (kLow > m + 1 || zonesHere - kLow > sorted.length - m - 1) continue;
+        const ratio = (low / kLow) / ((total - low) / (zonesHere - kLow));
+        const uneven = Math.max(ratio, 1 / ratio);
+        // Load per zone on one side ÷ the other. A cut along a main road may be more uneven.
+        const onMainRoad = links > 0 && walls >= 0.7 * links;
+        if (uneven > maxUneven + (onMainRoad ? 0.15 : 0)) continue;
+        // Strips: each side must be wide enough for its zones to be roughly square.
+        const here = (proj(i) + proj(sorted[m + 1])) / 2;
+        const thin = (width, count, zonesIn) => {
+          const squareSide = Math.sqrt((count * cellArea) / zonesIn);
+          return width < GRID_THIN * squareSide ? ((GRID_THIN * squareSide) / Math.max(width, 1)) ** 2 : 1;
+        };
+        const score = cost * (1 + 3 * Math.log(uneven)) * thin(here - start, m + 1, kLow) * thin(end - here, sorted.length - m - 1, zonesHere - kLow);
+        if (!best || score < best.score) best = { score, sorted, m, kLow };
+      }
+      for (const i of part) side[i] = 0;
+    }
+    if (!best) {
+      // No tidy place to cut: halve the load along the longer way.
+      const spans = dirs.map(([ux, uy]) => { const p = part.map(i => cells[i].x * ux + cells[i].y * uy); return Math.max(...p) - Math.min(...p); });
+      const [ux, uy] = dirs[spans[0] >= spans[1] ? 0 : 1];
+      const sorted = part.slice().sort((a, b) => (cells[a].x * ux + cells[a].y * uy) - (cells[b].x * ux + cells[b].y * uy) || a - b);
+      const kLow = Math.floor(zonesHere / 2);
+      let low = 0, m = 0;
+      while (m < sorted.length - (zonesHere - kLow) - 1 && (low + cells[sorted[m]].effort <= (total * kLow) / zonesHere || m < kLow - 1)) { low += cells[sorted[m]].effort; m++; }
+      best = { sorted, m: Math.max(kLow - 1, m - 1), kLow };
+    }
+    cut(best.sorted.slice(0, best.m + 1), best.kLow);
+    cut(best.sorted.slice(best.m + 1), zonesHere - best.kLow);
+  };
+  cut(list, k);
+  return Int32Array.from(list, i => labelOf.get(i));
 }
 
 // The direction most streets run in, as an angle in [0, π/2) (streets at

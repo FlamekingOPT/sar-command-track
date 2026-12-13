@@ -27,8 +27,8 @@ const TILE_SIZE_DEG = 0.05;
 
 // Hand-drawn test boundaries, picked for the failure cases in docs/HANDOFF.md.
 const CASES = [
-  { name: 'Beverly Hills flats: Wilshire / Charleville (zone notes 2026-12-13, approx.)', count: 25, ring: [
-    [-118.4110, 34.0670], [-118.3735, 34.0712], [-118.3715, 34.0545], [-118.4025, 34.0560], [-118.4090, 34.0625], [-118.4110, 34.0670]] },
+  { name: 'Beverly Hills flats: Wilshire / Charleville (zone notes 2026-12-13, exact boundary)', count: 25, ring: [
+    [-118.41152, 34.06915], [-118.37041, 34.07021], [-118.36861, 34.04995], [-118.40303, 34.05251], [-118.40946, 34.05806], [-118.41152, 34.06915]] },
   { name: 'Mid-Wilshire: Olympic / Pico / San Vicente (zone notes 2026-12-12, approx.)', count: 25, ring: [
     [-118.3662, 34.0782], [-118.3309, 34.0805], [-118.3230, 34.0535], [-118.3645, 34.0441], [-118.3662, 34.0782]] },
   { name: 'Pico-Robertson / Beverly Hills grid (test search 2026-12-12, approx.)', count: 20, ring: [

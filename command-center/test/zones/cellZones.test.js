@@ -224,15 +224,27 @@ describe('cellZones', () => {
       const tight = cellZones(square, 12, { streetLines: withRoad, mainRoads: 1.01 });
       const loose = cellZones(square, 12, { streetLines: withRoad, mainRoads: 3 });
       // A generous limit is met by the strongest setting, first try.
-      expect(loose.stats.mainRoadProfile).toBe('hard');
+      expect(loose.stats.mainRoadProfile).toBe('grid');
       expect(loose.stats.profilesTried).toBe(1);
       expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
       // An impossible limit tries every setting and returns the most even result.
-      expect(tight.stats.profilesTried).toBe(5);
+      expect(tight.stats.profilesTried).toBe(8);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
       // The default limit is 1.5.
       expect(cellZones(square, 12, { streetLines: withRoad }).stats.maxSpreadAllowed).toBe(1.5);
+    });
+
+    it("shape 'roads' skips the straight-cut method and still covers the area", () => {
+      const roads = cellZones(square, 12, { streetLines: withRoad, shape: 'roads', mainRoads: 3 });
+      expect(roads.stats.mainRoadProfile).toBe('hard');
+      expect(roads.zones).toHaveLength(12);
+      const covered = roads.zones.reduce((sum, z) => sum + turf.area(z), 0);
+      expect(covered / turf.area(square)).toBeGreaterThan(0.999);
+      const squareRun = cellZones(square, 12, { streetLines: withRoad, mainRoads: 3 });
+      const coveredSquare = squareRun.zones.reduce((sum, z) => sum + turf.area(z), 0);
+      expect(coveredSquare / turf.area(square)).toBeGreaterThan(0.999);
+      expect(overlapArea(squareRun.zones) / turf.area(square)).toBeLessThan(1e-6);
     });
 
     it('strict holds the main road at least as well as balanced', () => {
