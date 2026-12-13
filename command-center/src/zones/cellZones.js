@@ -94,6 +94,7 @@ export const MAIN_ROAD_PROFILES = [
   // 2026-12-13: with straight cuts alone 71 of 100 zones had a main road
   // running through them ("still crossing major streets", zone note 4).
   { name: 'blocks', method: 'blocks', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
+  { name: 'blocks-traded', method: 'blocks', cutUneven: 1.12, trade: 'to-limit', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
   { name: 'blocks-even', method: 'blocks', bandShare: 0.72, cutUneven: 1.06, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'grid', method: 'grid', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
   { name: 'grid-even', method: 'grid', cutUneven: 1.05, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
@@ -430,6 +431,9 @@ function buildZones(boundary, zoneCount, {
   // the places a zone border can sit on a street.
   const streetLink = new Uint8Array(n * 6);
   const majorLink = new Uint8Array(n * 6); // a main road runs between the two cells
+  // Which way the streets between the two cells run: one bit per 15° of
+  // direction (gridCuts: a cut is only on a street that runs along it).
+  const linkDirs = new Uint16Array(n * 6);
   const snapSegs = []; // every street + barrier segment near the boundary, in metres
   if (snapToStreets) {
     const sb = new Map();
@@ -462,16 +466,18 @@ function buildZones(boundary, zoneCount, {
         const a = cells[i], b = cells[j];
         const gx0 = Math.floor(Math.min(a.x, b.x) / B), gx1 = Math.floor(Math.max(a.x, b.x) / B);
         const gy0 = Math.floor(Math.min(a.y, b.y) / B), gy1 = Math.floor(Math.max(a.y, b.y) / B);
-        let hit = false, big = false;
-        for (let gx = gx0; gx <= gx1 && !big; gx++) for (let gy = gy0; gy <= gy1 && !big; gy++) {
+        let hit = false, big = false, dirs = 0;
+        for (let gx = gx0; gx <= gx1; gx++) for (let gy = gy0; gy <= gy1; gy++) {
           const list = sb.get(`${gx},${gy}`);
           if (!list) continue;
           for (const sg of list) {
-            if ((hit && !sg[5]) || !segmentsCross(a.x, a.y, b.x, b.y, sg[0], sg[1], sg[2], sg[3])) continue;
+            if (!segmentsCross(a.x, a.y, b.x, b.y, sg[0], sg[1], sg[2], sg[3])) continue;
             hit = true;
-            if (sg[5]) { big = true; break; }
+            if (sg[5]) big = true;
+            dirs |= 1 << dirBin(Math.atan2(sg[3] - sg[1], sg[2] - sg[0]));
           }
         }
+        linkDirs[i * 6 + d] = dirs; linkDirs[j * 6 + d + 3] = dirs;
         if (hit) { streetLink[i * 6 + d] = 1; streetLink[j * 6 + d + 3] = 1; }
         if (big) { majorLink[i * 6 + d] = 1; majorLink[j * 6 + d + 3] = 1; }
       }
@@ -549,7 +555,7 @@ function buildZones(boundary, zoneCount, {
   compList.forEach((list, ci) => {
     const k = Math.min(alloc[ci], list.length);
     let targets = new Array(k).fill(compEffort[ci] / k);
-    const gridCtx = { nb, blocked, streetLink, majorLink, segs: snapSegs, segCell, cellArea, uneven: profile.cutUneven };
+    const gridCtx = { nb, blocked, streetLink, majorLink, linkDirs, segs: snapSegs, segCell, cellArea, uneven: profile.cutUneven };
     let byBlocks = null;
     if (k > 1 && profile.method === 'blocks' && snapToStreets && snapSegs.length) {
       byBlocks = roadBlocks(list, cells, k, gridCtx, { spread: profile.maxSpread, bandShare: profile.bandShare });
@@ -595,7 +601,7 @@ function buildZones(boundary, zoneCount, {
     // Straight borders: two zones that interlock are split again by one
     // straight line along the street grid.
     if (profile.straighten) {
-      tidy.straightened = straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, profile.straighten, streetGridAngle(snapSegs));
+      tidy.straightened = straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, profile.straighten, streetGridAngle(snapSegs), snapSegs, segCell, linkDirs);
       if (tidy.straightened) repairContiguity(cells, nb, blocked);
     }
   }
@@ -1967,6 +1973,19 @@ function zoneLoads(cells, zoneCount) {
   return load;
 }
 
+// Directions in 12 bins of 15° (a line's direction, so 0°–180°). alongMask:
+// the bins within one of a line's own — streets that run along that line.
+const DIR_BINS = 12;
+function dirBin(angle) {
+  let a = angle % Math.PI;
+  if (a < 0) a += Math.PI;
+  return Math.min(DIR_BINS - 1, Math.floor((a / Math.PI) * DIR_BINS));
+}
+function alongMask(angle) {
+  const b = dirBin(angle);
+  return (1 << b) | (1 << ((b + 1) % DIR_BINS)) | (1 << ((b + DIR_BINS - 1) % DIR_BINS));
+}
+
 // Zones by straight cuts (zone notes 2026-12-13: "why is this shaped like
 // this instead of keeping square/polygon"). The cells are cut in two by one
 // straight line along or across the street grid, and each part is cut again
@@ -1976,9 +1995,18 @@ function zoneLoads(cells, zoneCount) {
 // On a street grid every zone comes out a rectangle bounded by through
 // streets. Returns a zone index (0..k-1) per cell of `list`.
 const GRID_THIN = 0.6; // a part narrower than this × the side of a square zone makes strips
-function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs, segCell = null, cellArea, uneven: maxUneven = 1.12 }) {
+function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, linkDirs = null, segs, segCell = null, cellArea, uneven: maxUneven = 1.12 }) {
   const inPart = new Uint8Array(cells.length);
-  const linkCost = (i, d) => (majorLink[i * 6 + d] || blocked[i * 6 + d] ? MAJOR_BORDER_COST : streetLink[i * 6 + d] ? STREET_BORDER_COST : 1);
+  // A link costs little when the cut there lies on a street — one running
+  // along the cut (`along`: alongMask of the cut's direction), not across it:
+  // where long blocks have only short, offset cross streets, a cut across
+  // them comes out stepped (zone review 2026-12-13, below Wilshire).
+  const linkCost = (i, d, along) => {
+    const at = i * 6 + d;
+    if (blocked[at]) return MAJOR_BORDER_COST;
+    if (linkDirs && !(linkDirs[at] & along)) return 1;
+    return majorLink[at] ? MAJOR_BORDER_COST : streetLink[at] ? STREET_BORDER_COST : 1;
+  };
   // The street grid can turn from one neighbourhood to the next: each part
   // is cut along the streets inside its own extent.
   const dirsFor = part => {
@@ -2008,6 +2036,7 @@ function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs, se
     let best = null;
     for (const [ux, uy] of dirs) {
       const proj = i => cells[i].x * ux + cells[i].y * uy;
+      const along = alongMask(Math.atan2(uy, ux) + Math.PI / 2); // the cut runs at right angles to (ux, uy)
       const sorted = part.slice().sort((a, b) => proj(a) - proj(b) || a - b);
       const start = proj(sorted[0]), end = proj(sorted[sorted.length - 1]);
       for (const i of part) side[i] = 2;
@@ -2018,7 +2047,7 @@ function gridCuts(list, cells, k, { nb, blocked, streetLink, majorLink, segs, se
           const j = nb[i * 6 + d];
           if (j < 0 || !side[j]) continue;
           const sign = side[j] === 2 ? 1 : -1;
-          cost += sign * linkCost(i, d);
+          cost += sign * linkCost(i, d, along);
           links += sign;
           if (majorLink[i * 6 + d] || blocked[i * 6 + d]) walls += sign;
         }
@@ -2295,12 +2324,29 @@ function streetGridAngle(segs) {
 // or barrier are left alone.
 const STRAIGHTEN_GAIN = 0.85;
 const STRAIGHTEN_PASSES = 6;
-function straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, band, gridAngle) {
+function straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, band, gridAngle, segs = null, segCell = null, linkDirs = null) {
   const n = cells.length;
-  const linkCost = (i, d) => (majorLink[i * 6 + d] || blocked[i * 6 + d] ? MAJOR_BORDER_COST : streetLink[i * 6 + d] ? STREET_BORDER_COST : 1);
+  // `along` (alongMask of a straight split's direction): only streets running along the split count, as in gridCuts.
+  const linkCost = (i, d, along = 0) => {
+    const at = i * 6 + d;
+    if (blocked[at]) return MAJOR_BORDER_COST;
+    if (along && linkDirs && !(linkDirs[at] & along)) return 1;
+    return majorLink[at] ? MAJOR_BORDER_COST : streetLink[at] ? STREET_BORDER_COST : 1;
+  };
   const load = zoneLoads(cells, zoneTarget.length);
-  const dirs = [gridAngle, gridAngle + Math.PI / 2].map(a => [Math.cos(a), Math.sin(a)]);
+  const wholeAreaDirs = [gridAngle, gridAngle + Math.PI / 2].map(a => [Math.cos(a), Math.sin(a)]);
   const side = new Int8Array(n); // scratch: 1 = low side, 2 = high side, 0 = not in the pair
+  // The street grid turns from one neighbourhood to the next (and two can
+  // overlap): each pair is split along the streets in its own cells.
+  const segsOf = segCell ? new Map() : null; // cell -> its street segments
+  if (segsOf) segs.forEach((g, gi) => { const c = segCell[gi]; if (c < 0) return; if (!segsOf.has(c)) segsOf.set(c, []); segsOf.get(c).push(g); });
+  const dirsFor = all => {
+    if (!segsOf) return wholeAreaDirs;
+    const inside = [];
+    for (const i of all) { const list = segsOf.get(i); if (list) for (const g of list) inside.push(g); }
+    if (inside.length < 8) return wholeAreaDirs;
+    return streetGridAngles(inside).flatMap(a => [a, a + Math.PI / 2]).map(a => [Math.cos(a), Math.sin(a)]);
+  };
   let changed = 0;
   for (let pass = 0; pass < STRAIGHTEN_PASSES; pass++) {
     const pairs = new Map();
@@ -2339,8 +2385,9 @@ function straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, 
       for (const i of mB) side[i] = 2;
       const before = borderCost();
       let best = null;
-      for (const [ux, uy] of dirs) {
+      for (const [ux, uy] of dirsFor(all)) {
         const proj = i => cells[i].x * ux + cells[i].y * uy;
+        const along = alongMask(Math.atan2(uy, ux) + Math.PI / 2);
         const sorted = all.slice().sort((a, b) => proj(a) - proj(b) || a - b);
         const meanA = mA.reduce((t, i) => t + proj(i), 0) / mA.length, meanB = mB.reduce((t, i) => t + proj(i), 0) / mB.length;
         const lowZone = meanA <= meanB ? p.A : p.B, highZone = lowZone === p.A ? p.B : p.A;
@@ -2352,7 +2399,7 @@ function straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, 
           for (let d = 0; d < 6; d++) {
             const j = nb[i * 6 + d];
             if (j < 0 || !side[j]) continue;
-            cost += side[j] === 2 ? linkCost(i, d) : -linkCost(i, d);
+            cost += side[j] === 2 ? linkCost(i, d, along) : -linkCost(i, d, along);
           }
           side[i] = 1;
           lowLoad += cells[i].effort;

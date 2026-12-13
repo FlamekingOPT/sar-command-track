@@ -73,7 +73,10 @@ describe('cellZones', () => {
     const { zones } = cellZones(square, 12, { streetLines: dense });
     const west = zones.filter(z => turf.centroid(z).geometry.coordinates[0] < mid);
     const east = zones.filter(z => turf.centroid(z).geometry.coordinates[0] >= mid);
-    expect(west.length).toBeGreaterThan(east.length);
+    // (A column of zones may straddle the middle, so compare sizes, not counts.)
+    const meanArea = list => list.reduce((t, z) => t + turf.area(z), 0) / list.length;
+    expect(west.length).toBeGreaterThanOrEqual(east.length);
+    expect(meanArea(west)).toBeLessThan(meanArea(east) * 0.8);
   });
 
   it('never lets a zone straddle a barrier', () => {
@@ -229,7 +232,7 @@ describe('cellZones', () => {
       expect(loose.stats.profilesTried).toBe(2);
       expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
       // An impossible limit tries every setting and returns the most even result.
-      expect(tight.stats.profilesTried).toBe(10);
+      expect(tight.stats.profilesTried).toBe(11);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
       // The default limit is 1.7.
