@@ -69,7 +69,7 @@ function loadStreets(boundary) {
   }
   const streetLines = [], barrierLines = [];
   for (const el of ways.values()) {
-    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), { highway: el.tags?.highway, waterway: el.tags?.waterway, major: MAJOR_HIGHWAYS.has(el.tags?.highway) });
+    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), { highway: el.tags?.highway, waterway: el.tags?.waterway, major: MAJOR_HIGHWAYS.has(el.tags?.highway), rank: el.tags?.highway === 'primary' ? 2 : 1 });
     const hw = el.tags?.highway, ww = el.tags?.waterway;
     const tunnel = el.tags?.tunnel && el.tags.tunnel !== 'no';
     if ((BARRIER_HIGHWAYS.has(hw) || BARRIER_WATERWAYS.has(ww)) && !tunnel) barrierLines.push(line);
@@ -183,7 +183,7 @@ function turnsOf(zone) {
   return turns;
 }
 
-function measure(zones, boundary, streetPts, barrierPts, distToLine, majorPts = []) {
+function measure(zones, boundary, streetPts, barrierPts, distToLine, majorPts = [], primaryPts = []) {
   const area = turf.area(boundary);
   const covered = zones.reduce((s, z) => s + turf.area(z), 0);
   let overlap = 0;
@@ -218,17 +218,19 @@ function measure(zones, boundary, streetPts, barrierPts, distToLine, majorPts = 
   });
   // Main road (primary/secondary) running through a zone's interior, more
   // than 40 m from its own edge.
-  let majorInside = 0, cutByMajor = 0;
+  let majorInside = 0, cutByMajor = 0, primaryInside = 0;
   zones.forEach(z => {
     let core = null;
     try { core = turf.buffer(z, -0.04, { units: 'kilometers' }); } catch { core = null; }
     const m = core && turf.area(core) > 0 ? metersInside(core, majorPts) : 0;
     majorInside += m;
+    if (m && primaryPts.length) primaryInside += metersInside(core, primaryPts);
     if (m >= 150) cutByMajor++;
   });
   return {
     zones: zones.length,
     majorInsideM: Math.round(majorInside),
+    primaryInsideM: Math.round(primaryInside),
     cutByMajor,
     turnsPerZone: +(zones.reduce((t, z) => t + turnsOf(z), 0) / zones.length).toFixed(1),
     iqMin: +Math.min(...iqs).toFixed(3),
@@ -254,6 +256,7 @@ for (const c of CASES.filter((_, i) => !ONLY.length || ONLY.includes(i))) {
   const streetPts = samplePoints(streetLines, 15);
   const barrierPts = samplePoints(barrierLines, 15);
   const majorPts = samplePoints(streetLines.filter(l => l.properties.major), 15);
+  const primaryPts = samplePoints(streetLines.filter(l => l.properties.major && l.properties.rank === 2), 15);
   console.log(`\n=== ${c.name} — ${(turf.area(boundary) / 1e6).toFixed(1)} km², ${c.count} zones requested`);
   console.log(`    ${streetLines.length} street ways, ${barrierLines.length} barrier ways${missing ? `, ${missing} TILES MISSING` : ''}`);
 
@@ -265,15 +268,15 @@ for (const c of CASES.filter((_, i) => !ONLY.length || ONLY.includes(i))) {
   const hexMs = Date.now() - t;
   const hexOrdered = orderZonesForNumbering(hex.zones);
   t = Date.now();
-  const cell = cellZones(boundary, c.count, { streetLines, barrierLines, mainRoads: process.env.LAB_MAINROADS ?? 'balanced', onlyProfile: process.env.LAB_PROFILE || undefined });
+  const cell = cellZones(boundary, c.count, { streetLines, barrierLines, mainRoads: Number(process.env.LAB_MAINROADS) || (process.env.LAB_MAINROADS ?? 'balanced'), onlyProfile: process.env.LAB_PROFILE || undefined });
   const cellMs = Date.now() - t;
   const cellOrdered = orderZonesForNumbering(cell.zones);
   const distToLine = nearestLineIndex([...streetLines, ...barrierLines], boundary);
 
   const rows = {
-    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts, distToLine, majorPts) },
-    'cells, hexagon edges': { ms: hexMs, ...measure(hexOrdered, boundary, streetPts, barrierPts, distToLine, majorPts) },
-    'cells, street edges': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts, distToLine, majorPts) },
+    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts, distToLine, majorPts, primaryPts) },
+    'cells, hexagon edges': { ms: hexMs, ...measure(hexOrdered, boundary, streetPts, barrierPts, distToLine, majorPts, primaryPts) },
+    'cells, street edges': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts, distToLine, majorPts, primaryPts) },
   };
   console.table(rows);
   console.log('    cell stats:', JSON.stringify(cell.stats));

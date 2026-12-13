@@ -25,7 +25,7 @@ export function classifyForCells(elements) {
     const hw = el.tags?.highway;
     const ww = el.tags?.waterway;
     if (!hw && !ww) continue;
-    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), MAJOR_HIGHWAYS.has(hw) ? { major: true } : {});
+    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), MAJOR_HIGHWAYS.has(hw) ? { major: true, rank: hw === 'primary' ? 2 : 1 } : {});
     const tunnel = el.tags?.tunnel && el.tags.tunnel !== 'no';
     if ((BARRIER_HIGHWAYS.has(hw) || BARRIER_WATERWAYS.has(ww)) && !tunnel) barrierLines.push(line);
     if (hw && !NOT_WALKED.has(hw)) streetLines.push(line);

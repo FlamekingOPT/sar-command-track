@@ -227,12 +227,13 @@ describe('cellZones', () => {
       const tight = cellZones(square, 12, { streetLines: withRoad, mainRoads: 1.01 });
       const loose = cellZones(square, 12, { streetLines: withRoad, mainRoads: 3 });
       // A generous limit is met by the strongest settings: main-road blocks,
-      // checked against the first straight-cut setting (two runs).
-      expect(['blocks', 'grid']).toContain(loose.stats.mainRoadProfile);
-      expect(loose.stats.profilesTried).toBe(2);
+      // tried both ways (smaller roads first or not), then checked against
+      // the first straight-cut setting (three runs).
+      expect(['blocks', 'blocks-any', 'grid']).toContain(loose.stats.mainRoadProfile);
+      expect(loose.stats.profilesTried).toBe(3);
       expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
       // An impossible limit tries every setting and returns the most even result.
-      expect(tight.stats.profilesTried).toBe(11);
+      expect(tight.stats.profilesTried).toBe(13);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
       // The default limit is 1.7.
