@@ -8,11 +8,18 @@ import { gridZones } from '../zones/grid';
 import { validateZonePolygon, zonesToGenerate } from '../zones/reshape';
 import { createZones, updateZoneStatus, updateZonePolygon, deleteZone, watchZones, deleteZonesForBoundary } from '../firebase/zones';
 import { updateSearchBoundaries, updateSearchCommandBase, publishSearch, completeSearch, watchSearch } from '../firebase/searches';
-import { watchTracks, watchMarkers } from '../firebase/live';
+import { watchTracks, watchMarkers, deleteMarker } from '../firebase/live';
+import { buildPinLedger } from '../pins/pinLedger';
 import { createPin, deletePin, watchPins } from '../firebase/pins';
 import { createMessage, watchMessages } from '../firebase/messages';
 import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
+import { buildSearchActions } from './searchActions';
+import { DesktopToolbar } from './DesktopToolbar';
+import { CompactTopBar, CompactBanner, ModeBar } from './CompactChrome';
+import { BottomSheet } from '../ui/BottomSheet';
+import { unlockedBoundaryIdsFor, zoneBelongsTo } from './boundaryLocks';
+import { useIsCompact } from '../ui/useIsCompact';
 
 const DAY_ID = 'day-1';
 
@@ -38,6 +45,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [messages, setMessages] = useState([]);
   const [pinDropMode, setPinDropMode] = useState(false);
   const [pendingPinLocation, setPendingPinLocation] = useState(null);
+  const [selectedPinKey, setSelectedPinKey] = useState(null);
+  const [panelTab, setPanelTab] = useState('zones');
   const [commandBase, setCommandBase] = useState(null);
   const [commandBaseError, setCommandBaseError] = useState('');
   const [editingCommandBase, setEditingCommandBase] = useState(false);
@@ -46,6 +55,12 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [savingCommandBase, setSavingCommandBase] = useState(false);
   const [boundariesUnlocked, setBoundariesUnlocked] = useState(false);
   const mapRef = useRef(null);
+  const compact = useIsCompact();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [sheetState, setSheetState] = useState('peek');
+  const [sheetHeight, setSheetHeight] = useState(0);
+  const [selectedBoundaryId, setSelectedBoundaryId] = useState(null);
+  const [drawCanFinish, setDrawCanFinish] = useState(false);
 
   useEffect(() => {
     if (!showFeedback) return;
@@ -79,7 +94,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   function handleZoneClick(zone) {
     setSelectedZoneId(zone.id);
-    mapRef.current?.flyToZone(zone);
+    mapRef.current?.flyToZone(zone, { bottomInset: compact ? sheetHeight : 0 });
   }
 
   // The map hands back an id (layer features carry properties, not documents).
@@ -164,13 +179,27 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     }
   }
 
-  async function handlePinClick({ id, note }) {
+  function handlePinSelectFromLedger(entry) {
+    setSelectedPinKey(entry.key);
+    mapRef.current?.flyToPoint(entry, { bottomInset: compact ? sheetHeight : 0 });
+  }
+
+  function handlePinSelectFromMap(key) {
+    setSelectedPinKey(key);
+    setPanelTab('pins');
+    setSheetState('half'); // compact: bring the row up; no effect on desktop
+  }
+
+  async function handlePinDelete(entry) {
     if (readOnly) return;
-    if (!window.confirm(`Delete this pin?${note ? ` (${note})` : ''}`)) return;
+    const what = entry.kind === 'marker' ? 'searcher find' : 'pin';
+    if (!window.confirm(`Delete this ${what}? (${entry.note})`)) return;
     try {
-      await deletePin(searchId, DAY_ID, id);
+      if (entry.kind === 'marker') await deleteMarker(searchId, DAY_ID, entry.id);
+      else await deletePin(searchId, DAY_ID, entry.id);
+      setSelectedPinKey(k => (k === entry.key ? null : k));
     } catch (err) {
-      console.error('handlePinClick failed:', err);
+      console.error('handlePinDelete failed:', err);
     }
   }
 
@@ -186,6 +215,16 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   const readOnly = searchStatus === 'complete';
 
+  const pinLedger = buildPinLedger({ pins, markers: liveMarkers, volunteers });
+
+  // A selected pin can vanish under us (deleted here, by another command
+  // screen, or the searcher's marker removed) — don't leave the map ring and
+  // row highlight pointing at a ghost.
+  const ledgerKeys = [...pinLedger.finds, ...pinLedger.commandPins].map(e => e.key).join('|');
+  useEffect(() => {
+    if (selectedPinKey && !ledgerKeys.split('|').includes(selectedPinKey)) setSelectedPinKey(null);
+  }, [ledgerKeys, selectedPinKey]);
+
   // Line stays visible forever (the walked path is the record); only the live
   // position dot should disappear once that volunteer's zone is marked searched.
   const statusByVolunteer = Object.fromEntries(
@@ -193,28 +232,16 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   );
   const tracksWithStatus = tracks.map(t => ({ ...t, zoneStatus: statusByVolunteer[t.volunteerId] }));
 
-  // Legacy zones predate boundaryId — the shim calls their boundary 'legacy-1',
-  // so a missing boundaryId is attributed there. Keeps "does this boundary have
-  // zones?" true for old searches.
-  const zoneBelongsTo = (z, boundaryId) => (z.boundaryId ?? 'legacy-1') === boundaryId;
-
-  // Boundaries with zones already generated stay locked (visible, not
-  // draggable) unless explicitly unlocked — see CommandMap's comment on
-  // unlockedBoundaryIds for why (field bug: an accidental whole-boundary
-  // drag silently deleted all its zones). A boundary with no zones yet is
-  // always safe to drag freely, so it's included here regardless.
+  // Locking rules live in boundaryLocks.js (desktop vs. compact/touch).
   // Memoized: CommandMap's boundary-sync effect depends on this Set by
   // reference, and calls draw.set(...) whenever it changes — which Mapbox
-  // GL Draw implicitly resets to simple_select mode. A plain `new Set(...)`
-  // here was a fresh object on every render, including the render from
-  // toggling draw mode, so every "Draw Boundary" click immediately undid
-  // itself: the button's state flipped, but Draw silently snapped back out
-  // of draw_polygon with no error, and clicking the map placed nothing.
-  const unlockedBoundaryIds = useMemo(() => new Set(
-    boundaries
-      .filter(b => boundariesUnlocked || !zones.some(z => zoneBelongsTo(z, b.id)))
-      .map(b => b.id)
-  ), [boundaries, boundariesUnlocked, zones]);
+  // GL Draw implicitly resets to simple_select mode. A fresh Set on every
+  // render (including the one from toggling draw mode) made every "Draw
+  // Boundary" click silently undo itself (fae2ac8).
+  const unlockedBoundaryIds = useMemo(
+    () => unlockedBoundaryIdsFor({ boundaries, zones, unlocked: boundariesUnlocked, compact }),
+    [boundaries, zones, boundariesUnlocked, compact],
+  );
 
   async function handleFeatureDrawn(feature) {
     if (readOnly) return;
@@ -338,162 +365,143 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     setTimeout(() => setCopiedLink(false), 2000);
   }
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '8px 16px', background: '#1e293b', color: '#f8fafc', alignItems: 'center' }}>
-        <button onClick={onBack} style={{ background: 'transparent', padding: '4px 8px' }}>← Searches</button>
-        <span style={{ fontWeight: 700, marginRight: 8 }}>{searchName || 'SAR Command'}</span>
-        {searchCode && (
-          <span
-            title="Telegram bind code — send /bind {code} in the group"
-            style={{ fontSize: 12, fontFamily: 'monospace', background: '#334155', color: '#f8fafc', padding: '3px 8px', borderRadius: 4, marginRight: 8 }}>
-            Bind: {searchCode}
-          </span>
-        )}
+  const selectedZone = zones.find(z => z.id === selectedZoneId);
+  const actions = buildSearchActions({
+    readOnly, searchStatus, drawMode,
+    hasBoundaries: boundaries.length > 0,
+    hasZones: zones.length > 0,
+    boundaryNeedsZones: boundaries.some(b => !zones.some(z => zoneBelongsTo(z, b.id))),
+    selectedZoneNumber: selectedZoneId ? (selectedZone?.number ?? '') : null,
+    zoneEditing: !!zoneEditId,
+    boundariesUnlocked,
+    showLockToggle: boundaries.some(b => zones.some(z => zoneBelongsTo(z, b.id))),
+    pinDropMode, commandBase, generatingZones, generatingStatus, copiedLink, searchCode,
+    feedbackOpen: showFeedback,
+    compact,
+  }, {
+    onToggleDrawBoundary: () => setDrawMode(m => (m === 'boundary' ? 'idle' : 'boundary')),
+    onToggleZoneEdit: handleToggleZoneEdit,
+    onToggleBoundaryLock: () => setBoundariesUnlocked(u => !u),
+    onDropPin: handleTogglePinDrop,
+    onEditCommandBase: handleOpenCommandBaseEditor,
+    onGenerate: handleGenerateZones,
+    onSendOut: async () => { await publishSearch(searchId); },
+    onCopyLink: handleCopyPickerLink,
+    onComplete: handleComplete,
+    onReportIssue: () => setShowFeedback(s => !s),
+    onSignOut: onLogout,
+  });
 
-        {/* Step 1: draw one or more boundaries — stays available once active so
-            command can extend a live search, not just during initial setup */}
-        {!readOnly && (
-          <button
-            onClick={() => setDrawMode(m => m === 'boundary' ? 'idle' : 'boundary')}
-            style={{ background: drawMode === 'boundary' ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {drawMode === 'boundary'
-              ? '✏ Drawing boundary… (double-click to finish)'
-              : boundaries.length ? '📍 Add Boundary' : '📍 Step 1: Draw Search Boundary'}
-          </button>
-        )}
+  // Compact-only: which floating mode bar (if any) is showing.
+  const mode = !compact || readOnly ? null
+    : drawMode === 'boundary' ? 'draw'
+    : zoneEditId ? 'reshape'
+    : pinDropMode && !pendingPinLocation ? 'pin'
+    : boundariesUnlocked ? 'editBoundaries'
+    : null;
 
-        {/* Reshape the selected zone by dragging its vertices. Only one zone at
-            a time — Draw holds that zone alone while the mode is on. */}
-        {!readOnly && selectedZoneId && (
-          <button
-            onClick={handleToggleZoneEdit}
-            style={{ background: zoneEditId ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {zoneEditId
-              ? '✓ Done reshaping'
-              : `✎ Reshape zone ${zones.find(z => z.id === selectedZoneId)?.number ?? ''}`}
-          </button>
-        )}
-        {zoneEditError && (
-          <span style={{ color: '#fca5a5', fontSize: 13 }}>{zoneEditError}</span>
-        )}
+  // Starting any mode collapses the sheet so the map is free to tap.
+  useEffect(() => { if (mode) setSheetState('peek'); }, [mode]);
+  // Leaving boundary edit drops the stale selection (Delete would target it).
+  useEffect(() => { if (!boundariesUnlocked) setSelectedBoundaryId(null); }, [boundariesUnlocked]);
+  // Draw's trash doesn't fire selectionchange — drop a selection whose
+  // boundary is gone so Delete boundary doesn't linger.
+  useEffect(() => {
+    if (selectedBoundaryId && !boundaries.some(b => b.id === selectedBoundaryId)) setSelectedBoundaryId(null);
+  }, [boundaries, selectedBoundaryId]);
 
-        {/* Boundaries with zones stay locked (visible, not draggable) unless
-            explicitly unlocked — see unlockedBoundaryIds' comment. Only shown
-            once there's something to protect. */}
-        {!readOnly && boundaries.some(b => zones.some(z => zoneBelongsTo(z, b.id))) && (
-          <button
-            onClick={() => setBoundariesUnlocked(u => !u)}
-            title={boundariesUnlocked ? 'Boundaries can be dragged — click to lock' : 'Boundaries are locked against accidental drags'}
-            style={{ background: boundariesUnlocked ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {boundariesUnlocked ? '🔓 Boundaries Unlocked' : '🔒 Boundaries Locked'}
-          </button>
-        )}
+  const bannerItems = [
+    generateError && { key: 'gen-error', tone: 'error', text: generateError, onDismiss: () => setGenerateError('') },
+    generateNotice && { key: 'gen-notice', tone: 'notice', text: generateNotice, onDismiss: () => setGenerateNotice('') },
+    commandBaseError && { key: 'cb-error', tone: 'error', text: commandBaseError, onDismiss: () => setCommandBaseError('') },
+    zoneEditError && { key: 'zone-error', tone: 'error', text: zoneEditError, onDismiss: () => setZoneEditError('') },
+  ].filter(Boolean);
 
-        {/* Drop a pin with a note anywhere on the map — visible to searchers. */}
-        {!readOnly && (
-          <button
-            onClick={handleTogglePinDrop}
-            style={{ background: pinDropMode ? '#7c3aed' : '#334155', padding: '4px 12px' }}>
-            {pinDropMode ? '📌 Click map to drop pin…' : '📌 Drop Pin'}
-          </button>
-        )}
-
-        {/* A search's home base — the map auto-flies here once when the
-            search is opened, so command doesn't start zoomed out to the LA
-            basin default. Inline field, not window.prompt: a native prompt()
-            dialog turned out to be easy to miss/inaccessible in some
-            environments (field feedback 2026-09-17). */}
-        {!readOnly && editingCommandBase && (
-          <>
-            <input
-              value={commandBaseInput}
-              onChange={e => setCommandBaseInput(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') handleSaveCommandBase(); if (e.key === 'Escape') setEditingCommandBase(false); }}
-              placeholder="Command base address"
-              autoFocus
-              style={{ width: 220, padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }} />
-            <button onClick={handleSaveCommandBase} disabled={savingCommandBase}
-              style={{ background: '#3b82f6', padding: '4px 12px', fontWeight: 600 }}>
-              {savingCommandBase ? 'Saving…' : 'Save'}
-            </button>
-            <button onClick={() => setEditingCommandBase(false)} style={{ background: '#334155', padding: '4px 12px' }}>
-              Cancel
-            </button>
-          </>
-        )}
-        {!readOnly && !editingCommandBase && (
-          <button onClick={handleOpenCommandBaseEditor} title={commandBase?.address}
-            style={{ background: '#334155', padding: '4px 12px', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            🏠 {commandBase ? commandBase.address : 'Set Command Base'}
-          </button>
-        )}
-        {commandBaseError && (
-          <span style={{ color: '#fca5a5', fontSize: 13 }}>{commandBaseError}</span>
-        )}
-
-        {/* Step 2: zone count (command types the total; walked/driven suggester
-            removed 2026-07-16 — it proposed absurd counts like 1031) */}
-        {!readOnly && boundaries.length > 0
-          && boundaries.some(b => !zones.some(z => zoneBelongsTo(z, b.id))) && (
-          <>
-            <span style={{ fontSize: 13, opacity: 0.7 }}>
-              {zones.length ? 'Zones for new boundary' : 'Step 2: Zones'}
-            </span>
-            <input
-              type="number" min={1} value={zoneCount}
-              onChange={e => setZoneCount(Math.max(1, Number(e.target.value)))}
-              style={{ width: 64, padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }} />
-            <button
-              onClick={handleGenerateZones}
-              disabled={generatingZones}
-              style={{ background: '#3b82f6', padding: '4px 12px', fontWeight: 600 }}>
-              {generatingZones ? generatingStatus || 'Generating…' : '🗺 Generate Zones'}
-            </button>
-            {generateError && (
-              <span style={{ color: '#fca5a5', fontSize: 13 }}>{generateError}</span>
-            )}
-            {generateNotice && (
-              <span style={{ color: '#fcd34d', fontSize: 13 }}>{generateNotice}</span>
-            )}
-          </>
-        )}
-
-        {/* Step 3: send out */}
-        {searchStatus === 'setup' && zones.length > 0 && (
-          <button
-            onClick={async () => { await publishSearch(searchId); }}
-            style={{ background: '#22c55e', padding: '4px 12px', fontWeight: 700 }}>
-            Step 3: Send Out Search
-          </button>
-        )}
-
-        {searchStatus === 'active' && (
-          <>
-            <span style={{ color: '#22c55e', fontWeight: 700, fontSize: 14 }}>● ACTIVE</span>
-            <button onClick={handleCopyPickerLink} style={{ background: '#334155', padding: '4px 12px' }}>
-              {copiedLink ? '✓ Copied' : '🔗 Copy Sign-Up Link'}
-            </button>
-            <button onClick={handleComplete} style={{ background: '#7f1d1d', padding: '4px 12px' }}>
-              ■ Complete Search
-            </button>
-          </>
-        )}
-
-        {readOnly && (
-          <span style={{ color: '#9ca3af', fontWeight: 700, fontSize: 14 }}>VIEWING COMPLETED SEARCH — READ ONLY</span>
-        )}
-
-        <span style={{ flex: 1 }} />
-        {/* Report a bug/feature straight from the search that surfaced it —
-            not gated by readOnly, reporting isn't a mutation of the search
-            itself, and a completed search can still have something worth
-            flagging. */}
-        <button onClick={() => setShowFeedback(s => !s)} style={{ background: showFeedback ? '#7c3aed' : '#334155', padding: '4px 12px' }}>
-          🐛 Report Issue
+  const assignedCount = new Set(zones.filter(z => z.assignedTo).map(z => z.assignedTo)).size;
+  const pinCount = pinLedger.finds.length + pinLedger.commandPins.length;
+  const peekContent = selectedZone ? (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: '#111827' }}>
+      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <b>Zone {selectedZone.number}</b>
+        {' · '}{selectedZone.assignedTo ? (volunteers[selectedZone.assignedTo]?.name ?? 'Unknown searcher') : 'Open'}
+        {' · '}{(selectedZone.status ?? '').replace(/_/g, ' ')}
+      </span>
+      {!readOnly && (
+        <button onClick={handleToggleZoneEdit} style={{ minHeight: 36, padding: '6px 12px', background: zoneEditId ? '#f59e0b' : '#1e3a5f', color: '#fff', borderRadius: 8, fontSize: 13 }}>
+          {zoneEditId ? 'Done' : 'Reshape'}
         </button>
-        <button onClick={onLogout} style={{ background: '#334155', padding: '4px 12px' }}>Sign Out</button>
-      </div>
+      )}
+      <button onClick={() => setSelectedZoneId(null)} aria-label="Clear zone selection" style={{ minHeight: 36, padding: '6px 10px', background: 'transparent', color: '#6b7280' }}>✕</button>
+    </div>
+  ) : (
+    <div style={{ fontSize: 14, color: '#111827', textAlign: 'center' }}>
+      <b>Zones {zones.length}</b> · <b>Pins {pinCount}</b> <span style={{ color: '#6b7280' }}>· {assignedCount} assigned</span>
+    </div>
+  );
+
+  const zonePanel = (
+    <ZonePanel
+      zones={zones}
+      volunteers={volunteers}
+      messages={messages}
+      onStatusChange={handleStatusChange}
+      onZoneClick={handleZoneClick}
+      onSendMessage={handleSendMessage}
+      selectedZoneId={selectedZoneId}
+      readOnly={readOnly}
+      tab={panelTab}
+      onTabChange={setPanelTab}
+      ledger={pinLedger}
+      selectedPinKey={selectedPinKey}
+      onPinSelect={handlePinSelectFromLedger}
+      onPinDelete={handlePinDelete}
+      compact={compact}
+    />
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: compact ? '100dvh' : '100vh' }}>
+      {compact ? (
+        <CompactTopBar
+          searchName={searchName}
+          searchStatus={searchStatus}
+          readOnly={readOnly}
+          onBack={onBack}
+          actions={actions}
+          menuOpen={menuOpen}
+          onMenuOpenChange={setMenuOpen}
+          commandBaseEditor={{
+            editing: !readOnly && editingCommandBase,
+            value: commandBaseInput,
+            onChange: setCommandBaseInput,
+            onSave: handleSaveCommandBase,
+            onCancel: () => setEditingCommandBase(false),
+            saving: savingCommandBase,
+          }}
+          zoneCount={zoneCount}
+          onZoneCountChange={setZoneCount}
+        />
+      ) : <DesktopToolbar
+        actions={actions}
+        searchName={searchName}
+        searchCode={searchCode}
+        readOnly={readOnly}
+        onBack={onBack}
+        zoneEditError={zoneEditError}
+        commandBaseEditor={{
+          editing: !readOnly && editingCommandBase,
+          value: commandBaseInput,
+          onChange: setCommandBaseInput,
+          onSave: handleSaveCommandBase,
+          onCancel: () => setEditingCommandBase(false),
+          saving: savingCommandBase,
+          error: commandBaseError,
+        }}
+        zoneCount={zoneCount}
+        onZoneCountChange={setZoneCount}
+        generateError={generateError}
+        generateNotice={generateNotice}
+      />}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <div style={{ position: 'relative', flex: 1, height: '100%' }}>
           <CommandMap
@@ -518,10 +526,31 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             pins={pins}
             pinDropMode={pinDropMode}
             onPinDrop={handlePinDrop}
-            onPinClick={handlePinClick}
+            onPinSelect={handlePinSelectFromMap}
+            selectedPinKey={selectedPinKey}
+            compact={compact}
+            onDrawCanFinishChange={setDrawCanFinish}
+            onBoundarySelect={setSelectedBoundaryId}
+            onDrawExit={() => setDrawMode('idle')}
           />
+          {compact && (
+            <ModeBar
+              mode={mode}
+              canFinish={drawCanFinish}
+              hasSelectedBoundary={!!selectedBoundaryId}
+              onFinish={() => mapRef.current?.finishDrawing()}
+              onCancel={() => {
+                if (mode === 'draw') { mapRef.current?.cancelDrawing(); setDrawMode('idle'); }
+                else handleTogglePinDrop();
+              }}
+              onDone={() => (mode === 'reshape' ? handleToggleZoneEdit() : setBoundariesUnlocked(false))}
+              onDeleteBoundary={() => mapRef.current?.deleteSelectedBoundary()}
+            />
+          )}
+          {compact && <CompactBanner items={bannerItems} top={mode ? 72 : 8} />}
           {pendingPinLocation && (
             <PinForm
+              compact={compact}
               location={pendingPinLocation}
               onSave={handleSavePin}
               onCancel={() => setPendingPinLocation(null)}
@@ -529,7 +558,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           )}
           {showFeedback && (
             <div style={{
-              position: 'absolute', top: 12, right: 12, zIndex: 10, width: 320,
+              position: 'absolute', top: 12, right: 12, zIndex: 10, ...(compact ? { left: 12 } : { width: 320 }),
               maxHeight: 'calc(100% - 24px)', overflowY: 'auto',
               background: '#fff', borderRadius: 10, boxShadow: '0 4px 16px rgba(0,0,0,0.25)',
             }}>
@@ -553,17 +582,13 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
               </div>
             </div>
           )}
+          {compact && (
+            <BottomSheet state={sheetState} onStateChange={setSheetState} peek={peekContent} onHeightChange={setSheetHeight}>
+              {zonePanel}
+            </BottomSheet>
+          )}
         </div>
-        <ZonePanel
-          zones={zones}
-          volunteers={volunteers}
-          messages={messages}
-          onStatusChange={handleStatusChange}
-          onZoneClick={handleZoneClick}
-          onSendMessage={handleSendMessage}
-          selectedZoneId={selectedZoneId}
-          readOnly={readOnly}
-        />
+        {!compact && zonePanel}
       </div>
     </div>
   );
