@@ -380,6 +380,11 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     const draw = drawRef.current;
     if (!map || !draw || !mapLoaded) return;
+    // draw.set() replaces every Draw feature — including a boundary still
+    // being drawn — and drops Draw out of draw_polygon. Hold the sync until
+    // drawing ends (drawMode is a dep, so it runs then). Seen when rotating /
+    // unfolding mid-draw switches layout and the lock set changes.
+    if (drawMode !== 'idle' && draw.getMode() === 'draw_polygon') return;
     const editingZone = zoneEditId ? zonesRef.current.find(z => z.id === zoneEditId) : null;
     if (editingZone?.polygon) {
       // Reshaping puts ONLY that zone in Draw: boundaries drop to the read-only
@@ -410,7 +415,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         boundaries.map(b => ({ type: 'Feature', geometry: b.geometry, properties: {} }))
       ));
     }
-  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds]);
+  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds, drawMode]);
 
   useEffect(() => {
     const map = mapRef.current;

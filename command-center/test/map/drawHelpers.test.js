@@ -19,4 +19,9 @@ describe('canFinishPolygon', () => {
   it('collapses duplicates', () => {
     expect(canFinishPolygon([[0, 0], [0, 0], [1, 0], [1, 0], [0, 0]])).toBe(false);
   });
+
+  it('ignores Draw placeholder (null) coordinates in a fresh ring', () => {
+    expect(canFinishPolygon([null, null])).toBe(false);
+    expect(canFinishPolygon([[0, 0], [1, 0], [1, 1], null])).toBe(true);
+  });
 });

@@ -404,6 +404,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   useEffect(() => { if (mode) setSheetState('peek'); }, [mode]);
   // Leaving boundary edit drops the stale selection (Delete would target it).
   useEffect(() => { if (!boundariesUnlocked) setSelectedBoundaryId(null); }, [boundariesUnlocked]);
+  // Draw's trash doesn't fire selectionchange — drop a selection whose
+  // boundary is gone so Delete boundary doesn't linger.
+  useEffect(() => {
+    if (selectedBoundaryId && !boundaries.some(b => b.id === selectedBoundaryId)) setSelectedBoundaryId(null);
+  }, [boundaries, selectedBoundaryId]);
 
   const bannerItems = [
     generateError && { key: 'gen-error', tone: 'error', text: generateError, onDismiss: () => setGenerateError('') },
