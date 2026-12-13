@@ -5,6 +5,8 @@ import { ZonePanel } from '../ui/ZonePanel';
 import { PinForm } from '../ui/PinForm';
 import { allocateZoneCounts, orderZonesForNumbering } from '../zones/subdivider';
 import { gridZones } from '../zones/grid';
+import { cellZones } from '../zones/cellZones';
+import { fetchCellInputs } from '../zones/cellInputs';
 import { validateZonePolygon, zonesToGenerate } from '../zones/reshape';
 import { createZones, updateZoneStatus, updateZonePolygon, deleteZone, watchZones, deleteZonesForBoundary } from '../firebase/zones';
 import { updateSearchBoundaries, updateSearchCommandBase, publishSearch, completeSearch, watchSearch } from '../firebase/searches';
@@ -14,6 +16,9 @@ import { createPin, deletePin, watchPins } from '../firebase/pins';
 import { createMessage, watchMessages } from '../firebase/messages';
 import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
+import { watchZoneNotes } from '../firebase/feedback';
+import { ZoneNotesPanel } from './ZoneNotesPanel';
+import { parseZoneNote, numberZoneNotes, zoneNotesToFeatures, generatorInfoFromNotice } from './zoneNotes';
 import { buildSearchActions } from './searchActions';
 import { DesktopToolbar } from './DesktopToolbar';
 import { CompactTopBar, CompactBanner, ModeBar } from './CompactChrome';
@@ -22,6 +27,11 @@ import { unlockedBoundaryIdsFor, zoneBelongsTo } from './boundaryLocks';
 import { useIsCompact } from '../ui/useIsCompact';
 
 const DAY_ID = 'day-1';
+// TEST VERSION switch: a build made with VITE_ZONE_TEST=1 (the preview site)
+// adds the orange test bar — generator options, Clear zones, Zone notes.
+// The street-following zone generator itself is live (Jack, 2026-12-13): the
+// live build uses it by default, with the plain grid as a fallback choice.
+const ZONE_TEST = import.meta.env.VITE_ZONE_TEST === '1';
 
 export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [searchName, setSearchName] = useState('');
@@ -29,7 +39,12 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [drawMode, setDrawMode] = useState('idle');
   const [boundaries, setBoundaries] = useState([]);
   const [zoneCount, setZoneCount] = useState(25);
+  const [zoneMethod, setZoneMethod] = useState('cells');
   const [generateNotice, setGenerateNotice] = useState('');
+  // How uneven zone workloads may get to keep borders on main roads: 'strict'
+  // is 2× (Jack, 2026-12-13, after the test-site runs). The test bar can change it.
+  const [mainRoads, setMainRoads] = useState('strict');
+  const [zoneShape, setZoneShape] = useState('square');
   const [generatingZones, setGeneratingZones] = useState(false);
   const [generatingStatus, setGeneratingStatus] = useState('');
   const [generateError, setGenerateError] = useState('');
@@ -61,6 +76,69 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [sheetHeight, setSheetHeight] = useState(0);
   const [selectedBoundaryId, setSelectedBoundaryId] = useState(null);
   const [drawCanFinish, setDrawCanFinish] = useState(false);
+
+  // ── Zone notes (TEST VERSION only; everything here is inert unless
+  // ZONE_TEST) — draw an area/line/point and comment on the generated zones.
+  const [showZoneNotes, setShowZoneNotes] = useState(false);
+  const [zoneNotes, setZoneNotes] = useState([]);
+  const [noteDrawType, setNoteDrawType] = useState(null); // 'polygon' | 'line' | 'point' while drawing
+  const [pendingNoteGeometry, setPendingNoteGeometry] = useState(null); // drawn, comment not saved yet
+  const [selectedNoteId, setSelectedNoteId] = useState(null);
+  const [showResolvedNotes, setShowResolvedNotes] = useState(false);
+
+  useEffect(() => {
+    if (!ZONE_TEST) return;
+    return watchZoneNotes(
+      searchId,
+      stored => setZoneNotes(numberZoneNotes(stored.map(parseZoneNote))),
+      err => console.error('watchZoneNotes failed:', err),
+    );
+  }, [searchId]);
+
+  const zoneNoteFeatures = useMemo(() => {
+    if (!ZONE_TEST || !showZoneNotes) return null;
+    // The shape just drawn has already left Draw; keep it on the overlay while
+    // its comment is being typed.
+    const pending = pendingNoteGeometry ? [{ id: 'pending', number: '+', status: 'new', geometry: pendingNoteGeometry }] : [];
+    return zoneNotesToFeatures([...zoneNotes, ...pending], {
+      showResolved: showResolvedNotes,
+      selectedId: pendingNoteGeometry ? 'pending' : selectedNoteId,
+    });
+  }, [showZoneNotes, zoneNotes, pendingNoteGeometry, showResolvedNotes, selectedNoteId]);
+
+  // Draw can only do one job at a time: a note drawing gives way to boundary
+  // drawing, zone reshaping and pin dropping.
+  useEffect(() => {
+    if (noteDrawType && (drawMode !== 'idle' || zoneEditId || pinDropMode)) setNoteDrawType(null);
+  }, [noteDrawType, drawMode, zoneEditId, pinDropMode]);
+
+  function handleToggleZoneNotes() {
+    setNoteDrawType(null);
+    setPendingNoteGeometry(null);
+    setSelectedNoteId(null);
+    setShowZoneNotes(s => !s);
+  }
+
+  function handleNoteDrawType(type) {
+    setDrawMode('idle');
+    setZoneEditId(null);
+    setPinDropMode(false);
+    setPendingNoteGeometry(null);
+    setSelectedNoteId(null);
+    setNoteDrawType(current => (current === type ? null : type));
+  }
+
+  function handleNoteDrawn(geometry) {
+    setNoteDrawType(null);
+    setPendingNoteGeometry(geometry);
+  }
+
+  function handleSelectNote(noteId, { fly = false } = {}) {
+    setSelectedNoteId(noteId);
+    const note = fly ? zoneNotes.find(n => n.id === noteId) : null;
+    if (note?.geometry) mapRef.current?.flyToZone({ polygon: note.geometry });
+  }
+  // ── end zone notes
 
   useEffect(() => {
     if (!showFeedback) return;
@@ -119,7 +197,10 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     }
     setZoneEditError('');
     try {
-      await updateZonePolygon(searchId, DAY_ID, id, result.geometry);
+      // Test version: the first reshape also keeps the generator's original
+      // shape on the zone (generatedPolygon), for comparing against the edit.
+      const previous = ZONE_TEST ? zones.find(z => z.id === id)?.polygon ?? null : null;
+      await updateZonePolygon(searchId, DAY_ID, id, result.geometry, previous);
     } catch (err) {
       console.error('handleZoneReshaped failed:', err);
       setZoneEditError('Could not save the new shape — check your connection.');
@@ -283,6 +364,14 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     if (hasZones) await deleteZonesForBoundary(searchId, DAY_ID, boundaryId);
   }
 
+  // Test version only: lets the lab copy the exact boundaries and zones of a
+  // test search (read from the browser console as window.__zoneTest).
+  useEffect(() => {
+    if (!ZONE_TEST) return undefined;
+    window.__zoneTest = { boundaries, zones, generateNotice };
+    return () => { delete window.__zoneTest; };
+  }, [boundaries, zones, generateNotice]);
+
   async function handleGenerateZones() {
     if (!boundaries.length) return;
     setGeneratingZones(true);
@@ -305,10 +394,62 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
       const notices = [];
       const alloc = allocateZoneCounts(remaining, targets.map(t => turf.area(t.feature)));
       const all = []; // { poly, boundaryId } across every target boundary
-      targets.forEach((t, i) => {
-        const polys = gridZones(t.feature, alloc[i]);
-        for (const p of polys) all.push({ poly: p, boundaryId: t.id });
-      });
+      if (zoneMethod !== 'grid') {
+        // Street-effort-balanced zones that respect freeways/rivers and follow streets.
+        const info = [];
+        for (let i = 0; i < targets.length; i++) {
+          const t = targets[i];
+          let inputs;
+          try {
+            inputs = await fetchCellInputs(t.feature, {
+              mapboxToken: import.meta.env.VITE_MAPBOX_TOKEN,
+              onProgress: (done, total) => setGeneratingStatus(done < total ? `Loading streets ${done}/${total} (uncached areas can take a minute)…` : "Building zones…"),
+            });
+          } catch (err) {
+            // Never leave command with no zones: without street data the
+            // generator still makes even, gap-free zones (balanced by area).
+            console.warn('[zone test] street data unavailable:', err);
+            inputs = { streetLines: [], barrierLines: [], tiles: 0, fromOverpass: 0, failed: err.message };
+          }
+          setGeneratingStatus('Building zones…');
+          await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
+          const started = performance.now();
+          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells', mainRoads, shape: zoneShape });
+          for (const z of made) {
+            // A zone in several pieces is saved as one zone per piece, so
+            // every stored zone stays a plain Polygon like the grid's.
+            const parts = z.geometry.type === 'MultiPolygon'
+              ? z.geometry.coordinates.map(c => turf.polygon(c))
+              : [turf.polygon(z.geometry.coordinates)];
+            for (const p of parts) all.push({ poly: p, boundaryId: t.id });
+          }
+          const efforts = made.map(z => z.properties.effort).filter(e => e > 0);
+          const spread = efforts.length ? Math.max(...efforts) / Math.min(...efforts) : 0;
+          if (!ZONE_TEST) {
+            // Live: say only what command needs to act on.
+            if (inputs.failed) info.push(`No street data (${inputs.failed}): zones are even by area only and their edges do not follow streets. To retry, delete the boundary's zones and Generate again, or switch to "Plain grid (old)"`);
+            continue;
+          }
+          info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
+            + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
+            + `${stats.compartments} compartments, `
+            + `main roads ${mainRoads}${stats.mainRoadProfile ? ` (held ${stats.mainRoadProfile}, limit ${stats.maxSpreadAllowed}×)` : ''}: ${stats.zonesCutByMajor} zones have a main road inside (~${stats.majorInsideM} m), `
+            + `${stats.leftoversHandedOver} main-road leftovers and ${stats.sliversHandedOver} slivers handed to neighbours, ${stats.thinStripsHandedOver} thin strips straightened, ${stats.bordersStraightened} interlocking borders re-split straight, `
+            + `${stats.turnsPerZone} corners per zone, thinnest zone shape ${stats.shapeWorst} (floor 0.36, ${stats.zonesBelowShapeFloor} below), `
+            + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
+            + `${Math.round(performance.now() - started)} ms`
+            + (inputs.fromMapbox ? ', street data from Mapbox' : '')
+            + (inputs.fromOverpass ? ', street data from public Overpass servers' : '')
+            + (inputs.failed ? ` — NO STREET DATA (${inputs.failed}). Zones are even by area only and edges do not follow streets. To retry: delete the zones and Generate again` : ''));
+          console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
+        }
+        if (info.length) notices.push(ZONE_TEST ? `TEST generator: ${info.join(' | ')}.` : `${info.join(' | ')}.`);
+      } else {
+        targets.forEach((t, i) => {
+          const polys = gridZones(t.feature, alloc[i]);
+          for (const p of polys) all.push({ poly: p, boundaryId: t.id });
+        });
+      }
 
       if (all.length) {
         // Numbering reads like a page ACROSS all boundaries: north rows first,
@@ -461,6 +602,59 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: compact ? '100dvh' : '100vh' }}>
+      {/* TEST VERSION bar: everything the zone generator test adds sits here,
+          so the toolbar below stays exactly the live one. */}
+      {ZONE_TEST && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', justifyContent: 'center', background: '#f59e0b', color: '#1e293b', fontWeight: 700, fontSize: 13, padding: '3px 8px' }}>
+          <span>{compact ? 'TEST VERSION — real database' : 'TEST VERSION — zone generator prototype. Uses the REAL database: name test searches "TEST".'}</span>
+          {!readOnly && (
+            <select
+              value={zoneMethod} onChange={e => setZoneMethod(e.target.value)}
+              title="Test version only: which zone generator to use"
+              style={{ padding: '3px 6px', background: '#fff7ed', border: '1px solid #b45309', color: '#1e293b', borderRadius: 4, fontSize: 13, maxWidth: '100%' }}>
+              <option value="cells">New: edges follow streets (test)</option>
+              <option value="cells-hex">New: hexagon edges (test)</option>
+              <option value="grid">Current: plain grid (live)</option>
+            </select>
+          )}
+          {!readOnly && zoneMethod === 'cells' && (
+            <select
+              value={zoneShape} onChange={e => setZoneShape(e.target.value)}
+              title="Test version only. Main-road blocks: each area between main roads gets whole zones. Straight cuts only: square zones along the street grid; main roads can end up inside zones. Follow main roads: borders hold to main roads; zones can interlock."
+              style={{ padding: '3px 6px', background: '#fff7ed', border: '1px solid #b45309', color: '#1e293b', borderRadius: 4, fontSize: 13, maxWidth: '100%' }}>
+              <option value="square">Shape: main-road blocks</option>
+              <option value="grid">Shape: straight cuts only</option>
+              <option value="roads">Shape: follow main roads</option>
+            </select>
+          )}
+          {!readOnly && zoneMethod === 'cells' && (
+            <select
+              value={mainRoads} onChange={e => setMainRoads(e.target.value)}
+              title="Test version only: how uneven zone workloads may get in exchange for keeping zone borders on main roads. The generator holds main roads as hard as it can within this limit."
+              style={{ padding: '3px 6px', background: '#fff7ed', border: '1px solid #b45309', color: '#1e293b', borderRadius: 4, fontSize: 13, maxWidth: '100%' }}>
+              <option value="strict">Uneven up to 2× (live)</option>
+              <option value="balanced">Uneven up to 1.7×</option>
+              <option value="off">Main roads: ignore</option>
+            </select>
+          )}
+          {/* Clear every zone so Generate can run again on the same boundaries. */}
+          {searchStatus === 'setup' && zones.length > 0 && (
+            <button
+              title="Test version only: deletes all zones of this search (boundaries and zone notes stay) so you can Generate again."
+              onClick={async () => {
+                if (!window.confirm('Delete all zones of this search? Boundaries and zone notes stay.')) return;
+                setGenerateNotice('');
+                for (const b of boundaries) await deleteZonesForBoundary(searchId, DAY_ID, b.id);
+              }}
+              style={{ background: '#b45309', color: '#fff', padding: '3px 10px', fontWeight: 600, fontSize: 13 }}>
+              ♻ Clear zones (test)
+            </button>
+          )}
+          <button onClick={handleToggleZoneNotes} style={{ background: showZoneNotes ? '#ea580c' : '#334155', color: '#fff', padding: '3px 10px', fontSize: 13 }}>
+            ✍ Zone notes{zoneNotes.some(n => n.status !== 'resolved') ? ` (${zoneNotes.filter(n => n.status !== 'resolved').length})` : ''}
+          </button>
+        </div>
+      )}
       {compact ? (
         <CompactTopBar
           searchName={searchName}
@@ -480,6 +674,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           }}
           zoneCount={zoneCount}
           onZoneCountChange={setZoneCount}
+          zoneMethod={ZONE_TEST ? undefined : zoneMethod}
+          onZoneMethodChange={setZoneMethod}
         />
       ) : <DesktopToolbar
         actions={actions}
@@ -499,6 +695,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
         }}
         zoneCount={zoneCount}
         onZoneCountChange={setZoneCount}
+        zoneMethod={ZONE_TEST ? undefined : zoneMethod}
+        onZoneMethodChange={setZoneMethod}
         generateError={generateError}
         generateNotice={generateNotice}
       />}
@@ -532,7 +730,31 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             onDrawCanFinishChange={setDrawCanFinish}
             onBoundarySelect={setSelectedBoundaryId}
             onDrawExit={() => setDrawMode('idle')}
+            noteDrawType={ZONE_TEST && showZoneNotes ? noteDrawType : null}
+            onNoteDrawn={handleNoteDrawn}
+            onNoteDrawCancelled={() => setNoteDrawType(null)}
+            zoneNotes={zoneNoteFeatures}
+            onNoteClick={handleSelectNote}
           />
+          {ZONE_TEST && showZoneNotes && (
+            <ZoneNotesPanel
+              notes={zoneNotes}
+              snapshot={{
+                searchId, searchName, dayId: DAY_ID, zones, boundaries,
+                zoneCountRequested: zoneCount, zoneMethod, mainRoads, zoneShape,
+                generatorInfo: generatorInfoFromNotice(generateNotice),
+              }}
+              drawType={noteDrawType}
+              onDrawTypeChange={handleNoteDrawType}
+              pendingGeometry={pendingNoteGeometry}
+              onPendingDone={() => setPendingNoteGeometry(null)}
+              selectedNoteId={selectedNoteId}
+              onSelectNote={handleSelectNote}
+              showResolved={showResolvedNotes}
+              onShowResolvedChange={setShowResolvedNotes}
+              onClose={handleToggleZoneNotes}
+            />
+          )}
           {compact && (
             <ModeBar
               mode={mode}
