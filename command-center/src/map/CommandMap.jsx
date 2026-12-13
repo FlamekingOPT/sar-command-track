@@ -3,6 +3,7 @@ import mapboxgl from 'mapbox-gl';
 import MapboxDraw from '@mapbox/mapbox-gl-draw';
 import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
 import * as turf from '@turf/turf';
+import { pinKey } from '../pins/pinLedger';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
 import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
@@ -14,7 +15,7 @@ const STATUS_COLORS = {
   in_progress: '#f59e0b', searched: '#22c55e', needs_re_search: '#ef4444',
 };
 
-export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinClick }, ref) {
+export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null }, ref) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const drawRef = useRef(null);
@@ -22,10 +23,10 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   const onFeatureDrawnRef = useRef(onFeatureDrawn);
   const pinDropModeRef = useRef(pinDropMode);
   const onPinDropRef = useRef(onPinDrop);
-  const onPinClickRef = useRef(onPinClick);
+  const onPinSelectRef = useRef(onPinSelect);
   useEffect(() => { pinDropModeRef.current = pinDropMode; }, [pinDropMode]);
   useEffect(() => { onPinDropRef.current = onPinDrop; }, [onPinDrop]);
-  useEffect(() => { onPinClickRef.current = onPinClick; }, [onPinClick]);
+  useEffect(() => { onPinSelectRef.current = onPinSelect; }, [onPinSelect]);
   // State (not a ref/isStyleLoaded check) so the data effects below re-run once
   // the map + sources are ready. Firestore data usually arrives before the map
   // finishes loading; without this the effects return early and never retry,
@@ -158,6 +159,15 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         },
         paint: { 'text-color': '#5b21b6', 'text-halo-color': '#ffffff', 'text-halo-width': 1.5 } });
 
+      // Ring around whichever pin is selected in the Pins tab — one ring layer
+      // per source (command pins and searcher finds live in separate sources),
+      // both filtered on the namespaced `key` so only one can ever match.
+      for (const source of ['command-pins', 'live-markers']) {
+        map.addLayer({ id: `${source}-selected-ring`, type: 'circle', source,
+          filter: ['==', ['get', 'key'], ''],
+          paint: { 'circle-radius': 14, 'circle-color': 'rgba(0,0,0,0)', 'circle-stroke-width': 3, 'circle-stroke-color': '#2563eb' } });
+      }
+
       // The search's command base — one point, always visible over everything
       // else on the map (it's the one landmark that never gets buried under
       // zones/tracks).
@@ -235,15 +245,21 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     map.on('mouseenter', 'zones-fill', () => { map.getCanvas().style.cursor = 'pointer'; });
     map.on('mouseleave', 'zones-fill', () => { map.getCanvas().style.cursor = ''; });
 
-    map.on('click', 'command-pins-dot', e => {
-      if (pinDropModeRef.current) return; // let the generic handler below drop a new pin instead
-      const hit = e.features?.[0];
-      if (hit) onPinClickRef.current?.({ id: hit.properties.id, note: hit.properties.note });
-    });
-    map.on('mouseenter', 'command-pins-dot', () => {
-      if (!pinDropModeRef.current) map.getCanvas().style.cursor = 'pointer';
-    });
-    map.on('mouseleave', 'command-pins-dot', () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
+    // Clicking a pin (command's or a searcher's find) SELECTS it — the Pins
+    // tab opens on its row. It used to pop a delete confirm, which turned any
+    // click meant to inspect a pin into a misfire risk; delete now lives only
+    // on the ledger row's ✕ (spec 2026-12-12-pin-ledger).
+    for (const layer of ['command-pins-dot', 'live-markers-dot']) {
+      map.on('click', layer, e => {
+        if (pinDropModeRef.current) return; // let the generic handler below drop a new pin instead
+        const hit = e.features?.[0];
+        if (hit) onPinSelectRef.current?.(hit.properties.key);
+      });
+      map.on('mouseenter', layer, () => {
+        if (!pinDropModeRef.current) map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
+    }
 
     // Plain map click (not tied to a layer) so dropping a pin works anywhere,
     // including empty water/unmapped areas that have no zones-fill feature.
@@ -273,6 +289,11 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       if (!map || !zone?.polygon) return;
       const [minX, minY, maxX, maxY] = turf.bbox(zone.polygon);
       map.fitBounds([[minX, minY], [maxX, maxY]], { padding: 120, maxZoom: 18, duration: 800 });
+    },
+    flyToPoint({ lat, lng }) {
+      const map = mapRef.current;
+      if (!map || typeof lat !== 'number' || typeof lng !== 'number') return;
+      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800 });
     },
   }), []);
 
@@ -386,7 +407,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     if (!map || !mapLoaded) return;
     map.getSource('live-markers')?.setData(
-      turf.featureCollection(liveMarkers.map(m => turf.point([m.lng, m.lat], { note: m.note ?? '' })))
+      turf.featureCollection(liveMarkers.map(m => turf.point([m.lng, m.lat], { id: m.id, key: pinKey('marker', m.id), note: m.note ?? '' })))
     );
   }, [liveMarkers, mapLoaded]);
 
@@ -394,9 +415,17 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     if (!map || !mapLoaded) return;
     map.getSource('command-pins')?.setData(
-      turf.featureCollection(pins.map(p => turf.point([p.lng, p.lat], { id: p.id, note: p.note ?? '' })))
+      turf.featureCollection(pins.map(p => turf.point([p.lng, p.lat], { id: p.id, key: pinKey('pin', p.id), note: p.note ?? '' })))
     );
   }, [pins, mapLoaded]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    for (const source of ['command-pins', 'live-markers']) {
+      map.setFilter(`${source}-selected-ring`, ['==', ['get', 'key'], selectedPinKey ?? '']);
+    }
+  }, [selectedPinKey, mapLoaded]);
 
   useEffect(() => {
     const map = mapRef.current;
