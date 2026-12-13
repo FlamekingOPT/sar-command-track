@@ -609,6 +609,19 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           </>
         )}
 
+        {/* Test version only: clear every zone so Generate can run again on the same boundaries. */}
+        {ZONE_TEST && searchStatus === 'setup' && zones.length > 0 && (
+          <button
+            title="Test version only: deletes all zones of this search (boundaries and zone notes stay) so you can Generate again."
+            onClick={async () => {
+              setGenerateNotice('');
+              for (const b of boundaries) await deleteZonesForBoundary(searchId, DAY_ID, b.id);
+            }}
+            style={{ background: '#b45309', padding: '4px 12px', fontWeight: 600 }}>
+            ♻ Clear zones (test)
+          </button>
+        )}
+
         {/* Step 3: send out */}
         {searchStatus === 'setup' && zones.length > 0 && (
           <button
