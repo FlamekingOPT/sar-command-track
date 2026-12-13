@@ -27,6 +27,8 @@ const TILE_SIZE_DEG = 0.05;
 
 // Hand-drawn test boundaries, picked for the failure cases in docs/HANDOFF.md.
 const CASES = [
+  { name: 'Mid-City / Hancock Park / Koreatown west (zone notes 2026-12-13 #4-5, exact boundary)', count: 83, ring: [
+    [-118.3688, 34.09281], [-118.36692, 34.03652], [-118.29826, 34.03924], [-118.30955, 34.09281], [-118.3688, 34.09281]] },
   { name: 'Beverly Hills flats: Wilshire / Charleville (zone notes 2026-12-13, exact boundary)', count: 25, ring: [
     [-118.41152, 34.06915], [-118.37041, 34.07021], [-118.36861, 34.04995], [-118.40303, 34.05251], [-118.40946, 34.05806], [-118.41152, 34.06915]] },
   { name: 'Mid-Wilshire: Olympic / Pico / San Vicente (zone notes 2026-12-12, approx.)', count: 25, ring: [
