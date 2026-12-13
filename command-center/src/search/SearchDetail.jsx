@@ -8,7 +8,8 @@ import { gridZones } from '../zones/grid';
 import { validateZonePolygon, zonesToGenerate } from '../zones/reshape';
 import { createZones, updateZoneStatus, updateZonePolygon, deleteZone, watchZones, deleteZonesForBoundary } from '../firebase/zones';
 import { updateSearchBoundaries, updateSearchCommandBase, publishSearch, completeSearch, watchSearch } from '../firebase/searches';
-import { watchTracks, watchMarkers } from '../firebase/live';
+import { watchTracks, watchMarkers, deleteMarker } from '../firebase/live';
+import { buildPinLedger } from '../pins/pinLedger';
 import { createPin, deletePin, watchPins } from '../firebase/pins';
 import { createMessage, watchMessages } from '../firebase/messages';
 import { geocodeAddress } from '../map/geocode';
@@ -38,6 +39,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [messages, setMessages] = useState([]);
   const [pinDropMode, setPinDropMode] = useState(false);
   const [pendingPinLocation, setPendingPinLocation] = useState(null);
+  const [selectedPinKey, setSelectedPinKey] = useState(null);
+  const [panelTab, setPanelTab] = useState('zones');
   const [commandBase, setCommandBase] = useState(null);
   const [commandBaseError, setCommandBaseError] = useState('');
   const [editingCommandBase, setEditingCommandBase] = useState(false);
@@ -164,13 +167,26 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     }
   }
 
-  async function handlePinClick({ id, note }) {
+  function handlePinSelectFromLedger(entry) {
+    setSelectedPinKey(entry.key);
+    mapRef.current?.flyToPoint(entry);
+  }
+
+  function handlePinSelectFromMap(key) {
+    setSelectedPinKey(key);
+    setPanelTab('pins');
+  }
+
+  async function handlePinDelete(entry) {
     if (readOnly) return;
-    if (!window.confirm(`Delete this pin?${note ? ` (${note})` : ''}`)) return;
+    const what = entry.kind === 'marker' ? 'searcher find' : 'pin';
+    if (!window.confirm(`Delete this ${what}? (${entry.note})`)) return;
     try {
-      await deletePin(searchId, DAY_ID, id);
+      if (entry.kind === 'marker') await deleteMarker(searchId, DAY_ID, entry.id);
+      else await deletePin(searchId, DAY_ID, entry.id);
+      setSelectedPinKey(k => (k === entry.key ? null : k));
     } catch (err) {
-      console.error('handlePinClick failed:', err);
+      console.error('handlePinDelete failed:', err);
     }
   }
 
@@ -185,6 +201,16 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   }, [searchId]);
 
   const readOnly = searchStatus === 'complete';
+
+  const pinLedger = buildPinLedger({ pins, markers: liveMarkers, volunteers });
+
+  // A selected pin can vanish under us (deleted here, by another command
+  // screen, or the searcher's marker removed) — don't leave the map ring and
+  // row highlight pointing at a ghost.
+  const ledgerKeys = [...pinLedger.finds, ...pinLedger.commandPins].map(e => e.key).join('|');
+  useEffect(() => {
+    if (selectedPinKey && !ledgerKeys.split('|').includes(selectedPinKey)) setSelectedPinKey(null);
+  }, [ledgerKeys, selectedPinKey]);
 
   // Line stays visible forever (the walked path is the record); only the live
   // position dot should disappear once that volunteer's zone is marked searched.
@@ -518,7 +544,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             pins={pins}
             pinDropMode={pinDropMode}
             onPinDrop={handlePinDrop}
-            onPinClick={handlePinClick}
+            onPinSelect={handlePinSelectFromMap}
+            selectedPinKey={selectedPinKey}
           />
           {pendingPinLocation && (
             <PinForm
@@ -563,6 +590,12 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           onSendMessage={handleSendMessage}
           selectedZoneId={selectedZoneId}
           readOnly={readOnly}
+          tab={panelTab}
+          onTabChange={setPanelTab}
+          ledger={pinLedger}
+          selectedPinKey={selectedPinKey}
+          onPinSelect={handlePinSelectFromLedger}
+          onPinDelete={handlePinDelete}
         />
       </div>
     </div>
