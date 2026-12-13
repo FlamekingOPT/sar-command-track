@@ -23,6 +23,16 @@ describe('classifyForCells', () => {
     expect(streetLines).toHaveLength(1);  // residential only
     expect(barrierLines).toHaveLength(2); // surface motorway + river
   });
+
+  it('marks primary and secondary streets as main roads', () => {
+    const { streetLines } = classifyForCells([
+      way(1, { highway: 'primary' }, [[-118.41, 34.05], [-118.40, 34.05]]),
+      way(2, { highway: 'secondary' }, [[-118.41, 34.051], [-118.40, 34.051]]),
+      way(3, { highway: 'tertiary' }, [[-118.41, 34.052], [-118.40, 34.052]]),
+      way(4, { highway: 'residential' }, [[-118.41, 34.053], [-118.40, 34.053]]),
+    ]);
+    expect(streetLines.map(l => !!l.properties.major)).toEqual([true, true, false, false]);
+  });
 });
 
 describe('fetchCellInputs', () => {

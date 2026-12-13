@@ -58,6 +58,31 @@ const BALANCE_ROUNDS = 30;
 const BALANCE_STALL = 6;          // rounds without improvement before stopping
 const BALANCE_GOOD_ENOUGH = 1.1;  // max ÷ min effort at which it stops early
 const BALANCE_MIN_GAP = 0.06;     // neighbours closer than this share of a fair load are left alone
+// Main roads (lines with properties.major — primary/secondary streets). A
+// team should not have to cross one inside its zone. When cells are grouped
+// into zones, a cell on the far side of a main road counts as this many mean
+// zone radii farther from the zone's centre — so a border settles on a main
+// road whenever one runs near where an even split would put it, and zones
+// stay evenly loaded (unlike freeways, main roads are not hard walls).
+const MAJOR_CROSS_ZONE_RADII = 0.8;
+const GEO_ITERATIONS = 30;
+const MAJOR_TOLL_STEPS = [1, 0.6, 0.35, 0.2];
+// "Even enough": no zone more than this share above or below its fair load.
+// 'strict' holds main roads harder at the cost of evenness; 'off' ignores them.
+export const MAIN_ROAD_TOLERANCE = { strict: 0.2, balanced: 0.12 };
+// Fine-tuning a border: a link on a main road costs this (an ordinary
+// street: STREET_BORDER_COST), so borders slide onto main roads first.
+const MAJOR_BORDER_COST = 0.03;
+// Street paths: a metre along a main road or barrier counts as this much.
+const MAJOR_ROUTE_WEIGHT = 0.6;
+// Street paths: every turn costs this many cell radii of extra street, so a
+// border stays on one street instead of stair-stepping block by block.
+const TURN_PENALTY_CELLS = 2.5;
+const TURN_ANGLE = Math.PI / 6;
+// Shape floor: zone area ÷ area of the circle around its two farthest points
+// (a square scores 0.64, a 1-by-3 strip 0.38). Evening out the workload may
+// not push a zone below this, nor make an already thin zone thinner.
+export const SHAPE_FLOOR = 0.36;
 
 const SQRT3 = Math.sqrt(3);
 // Edge i runs from vertex i to vertex i+1 (vertices at 0°, 60°, …); the
@@ -149,8 +174,11 @@ function allocate(total, weights) {
  */
 export function cellZones(boundary, zoneCount, {
   streetLines = [], barrierLines = [], cellsPerZone = CELLS_PER_ZONE, snapToStreets = true,
+  mainRoads = 'balanced',
 } = {}) {
   const count = Math.max(1, Math.floor(zoneCount));
+  const unevenTolerance = MAIN_ROAD_TOLERANCE[mainRoads];
+  const isMajor = line => unevenTolerance !== undefined && !!(line.properties && line.properties.major);
   const { toXY, toLngLat } = makeProjection(boundary);
   const polys = polygonsOf(boundary).map(rings => rings.map(ring => ring.map(toXY)));
   const areaM2 = turf.area(boundary);
@@ -305,16 +333,20 @@ export function cellZones(boundary, zoneCount, {
   // Links with a street (or barrier) running between the two cell centres:
   // the places a zone border can sit on a street.
   const streetLink = new Uint8Array(n * 6);
+  const majorLink = new Uint8Array(n * 6); // a main road runs between the two cells
   const snapSegs = []; // every street + barrier segment near the boundary, in metres
   if (snapToStreets) {
     const sb = new Map();
+    const barrierSet = new Set(barrierLines);
     for (const line of [...streetLines, ...barrierLines]) {
+      const major = isMajor(line);
+      const weight = major || barrierSet.has(line) ? MAJOR_ROUTE_WEIGHT : 1;
       for (const coords of lineCoords(line)) {
         for (let i = 0; i + 1 < coords.length; i++) {
           const [ax, ay] = toXY(coords[i]), [bx, by] = toXY(coords[i + 1]);
           if (Math.max(ax, bx) < minX - B || Math.min(ax, bx) > maxX + B
             || Math.max(ay, by) < minY - B || Math.min(ay, by) > maxY + B) continue;
-          const seg = [ax, ay, bx, by];
+          const seg = [ax, ay, bx, by, weight, major ? 1 : 0];
           snapSegs.push(seg);
           const gx0 = Math.floor(Math.min(ax, bx) / B), gx1 = Math.floor(Math.max(ax, bx) / B);
           const gy0 = Math.floor(Math.min(ay, by) / B), gy1 = Math.floor(Math.max(ay, by) / B);
@@ -334,15 +366,18 @@ export function cellZones(boundary, zoneCount, {
         const a = cells[i], b = cells[j];
         const gx0 = Math.floor(Math.min(a.x, b.x) / B), gx1 = Math.floor(Math.max(a.x, b.x) / B);
         const gy0 = Math.floor(Math.min(a.y, b.y) / B), gy1 = Math.floor(Math.max(a.y, b.y) / B);
-        let hit = false;
-        for (let gx = gx0; gx <= gx1 && !hit; gx++) for (let gy = gy0; gy <= gy1 && !hit; gy++) {
+        let hit = false, big = false;
+        for (let gx = gx0; gx <= gx1 && !big; gx++) for (let gy = gy0; gy <= gy1 && !big; gy++) {
           const list = sb.get(`${gx},${gy}`);
           if (!list) continue;
           for (const sg of list) {
-            if (segmentsCross(a.x, a.y, b.x, b.y, sg[0], sg[1], sg[2], sg[3])) { hit = true; break; }
+            if ((hit && !sg[5]) || !segmentsCross(a.x, a.y, b.x, b.y, sg[0], sg[1], sg[2], sg[3])) continue;
+            hit = true;
+            if (sg[5]) { big = true; break; }
           }
         }
         if (hit) { streetLink[i * 6 + d] = 1; streetLink[j * 6 + d + 3] = 1; }
+        if (big) { majorLink[i * 6 + d] = 1; majorLink[j * 6 + d + 3] = 1; }
       }
     }
   }
@@ -415,14 +450,14 @@ export function cellZones(boundary, zoneCount, {
     const k = Math.min(alloc[ci], list.length);
     const targets = new Array(k).fill(compEffort[ci] / k);
     zoneTarget.push(...targets);
-    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea);
+    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance });
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
   repairContiguity(cells, nb, blocked);
   let refineMoves = 0;
   if (snapToStreets && snapSegs.length) {
-    refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, zoneTarget);
+    refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget);
     if (refineMoves) repairContiguity(cells, nb, blocked);
   }
   const openGround = cells.map(c => OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7));
@@ -467,7 +502,14 @@ export function cellZones(boundary, zoneCount, {
       offStreetM: snap.offStreetM ?? 0,
     };
     run.effort = measure(run);
+    run.shape = run.zones.map(z => shapeScore(z, toXY));
     return run;
+  };
+  // True when `next` leaves some zone thinner than the shape floor and thinner
+  // than it was in `cur`.
+  const thinner = (next, cur) => {
+    const before = new Map(cur.ids.map((id, zi) => [id, cur.shape[zi]]));
+    return next.shape.some((v, zi) => v < SHAPE_FLOOR && v < (before.get(next.ids[zi]) ?? Infinity) * 0.98);
   };
 
   // Effort inside each finished zone outline: street metres plus the open-
@@ -539,7 +581,8 @@ export function cellZones(boundary, zoneCount, {
         const seen = [];
         for (let d = 0; d < 6; d++) {
           const j = nb[i * 6 + d];
-          if (j < 0 || blocked[i * 6 + d]) continue;
+          // …nor across a main road: that border is where it should be.
+          if (j < 0 || blocked[i * 6 + d] || majorLink[i * 6 + d]) continue;
           const Bz = cells[j].zone;
           if (Bz === A || seen.includes(Bz)) continue;
           const eB = effortOf.get(Bz);
@@ -576,7 +619,9 @@ export function cellZones(boundary, zoneCount, {
       const next = outline();
       balanceRounds++;
       // Balance never buys itself with border pulled off the streets.
-      const worse = next.zones.length < cur.zones.length || next.offStreetM > offStreetLimit || unevenness(next.effort) > unevenness(cur.effort) * 1.0001;
+      // …nor with a zone squeezed into a strip.
+      const worse = next.zones.length < cur.zones.length || next.offStreetM > offStreetLimit
+        || unevenness(next.effort) > unevenness(cur.effort) * 1.0001 || thinner(next, cur);
       if (worse) {
         for (let i = 0; i < n; i++) cells[i].zone = cur.cellZone[i];
         if (single || tried.length === 1) { for (const key of tried) tabu.add(key); stall++; }
@@ -591,6 +636,18 @@ export function cellZones(boundary, zoneCount, {
   const zones = best.zones;
   zones.forEach((z, zi) => { z.properties.effort = Math.round(best.effort[zi]); });
   const multipart = zones.filter(z => z.geometry.type === 'MultiPolygon').length;
+  // Scorecard. Main road left inside zones: every same-zone pair of cells
+  // with a main road between them stands for about one cell radius of road.
+  const majorIn = new Map();
+  for (let i = 0; i < n; i++) {
+    for (let d = 0; d < 3; d++) {
+      const j = nb[i * 6 + d];
+      if (j < 0 || !majorLink[i * 6 + d] || best.cellZone[i] !== best.cellZone[j]) continue;
+      majorIn.set(best.cellZone[i], (majorIn.get(best.cellZone[i]) ?? 0) + R);
+    }
+  }
+  const shapes = [...best.shape].sort((a, b) => a - b);
+  const turnCount = zones.reduce((t, z) => t + countTurns(z, toXY), 0);
 
   return {
     zones,
@@ -600,6 +657,12 @@ export function cellZones(boundary, zoneCount, {
       compartments: compList.length,
       cutLinks,
       mergedAcrossBarrier,
+      majorInsideM: Math.round([...majorIn.values()].reduce((t, v) => t + v, 0)),
+      zonesCutByMajor: [...majorIn.values()].filter(v => v >= 150).length,
+      shapeWorst: shapes.length ? Math.round(shapes[0] * 100) / 100 : 0,
+      shapeMedian: shapes.length ? Math.round(shapes[shapes.length >> 1] * 100) / 100 : 0,
+      zonesBelowShapeFloor: shapes.filter(v => v < SHAPE_FLOOR).length,
+      turnsPerZone: zones.length ? Math.round((10 * turnCount) / zones.length) / 10 : 0,
       multipart,
       refineMoves,
       ...best.stats,
@@ -610,11 +673,46 @@ export function cellZones(boundary, zoneCount, {
   };
 }
 
+// Compactness of a zone, 0..1: its area ÷ the area of the circle spanning its
+// two farthest corners. Unlike perimeter-based scores it does not punish a
+// border for following a winding street.
+export function shapeScore(zone, toXY) {
+  const pts = [];
+  for (const rings of polygonsOf(zone)) for (const p of rings[0]) pts.push(toXY(p));
+  const stride = Math.max(1, Math.ceil(pts.length / 120));
+  let d2 = 0;
+  for (let i = 0; i < pts.length; i += stride) {
+    for (let j = i + stride; j < pts.length; j += stride) {
+      const d = (pts[i][0] - pts[j][0]) ** 2 + (pts[i][1] - pts[j][1]) ** 2;
+      if (d > d2) d2 = d;
+    }
+  }
+  return d2 ? Math.min(1, turf.area(zone) / ((Math.PI * d2) / 4)) : 0;
+}
+
+// Corners of a zone outline: places where it turns by more than TURN_ANGLE.
+function countTurns(zone, toXY) {
+  let turns = 0;
+  for (const rings of polygonsOf(zone)) {
+    for (const ring of rings) {
+      const p = simplifyLine(ring.map(toXY), 2);
+      const m = p.length - 1; // closed ring: last point repeats the first
+      for (let i = 0; i < m; i++) {
+        const a = p[(i + m - 1) % m], b = p[i], c = p[(i + 1) % m];
+        const ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - b[0], vy = c[1] - b[1];
+        const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+        if (lu > 0.5 && lv > 0.5 && (ux * vx + uy * vy) / (lu * lv) < Math.cos(TURN_ANGLE)) turns++;
+      }
+    }
+  }
+  return turns;
+}
+
 // Capacity-constrained k-means (a power diagram): each cell joins the centre
 // minimising dist² − λ. λ rises for clusters under their effort target and
 // falls for those over, so clusters end up effort-balanced while staying
 // near-convex. Deterministic — farthest-point seeding, no Math.random.
-function clusterBalanced(list, cells, k, targets, cellArea) {
+function clusterBalanced(list, cells, k, targets, cellArea, grid = null) {
   const m = list.length;
   const xs = list.map(i => cells[i].x), ys = list.map(i => cells[i].y), es = list.map(i => cells[i].effort);
   const scale = (m * cellArea) / k / Math.PI; // mean cluster radius²
@@ -669,7 +767,110 @@ function clusterBalanced(list, cells, k, targets, cellArea) {
     }
     eta = Math.max(0.05, eta * 0.97);
   }
-  return best ?? labels;
+  if (!grid) return best ?? labels;
+
+  // ---- second phase: main roads -------------------------------------------
+  // Same balancing, but distance is now measured through the cells: straight-
+  // line distance plus whatever the cheapest cell-to-cell path adds on top of
+  // a free straight run — a toll for each main road crossed, or the detour
+  // around a barrier. Starts from the centres the first phase settled on.
+  const { nb, blocked, majorLink, R, unevenTolerance } = grid;
+  const local = new Map(list.map((g, t) => [g, t]));
+  const adj = new Int32Array(m * 6).fill(-1);
+  const toll = new Uint8Array(m * 6);
+  let anyToll = false;
+  for (let t = 0; t < m; t++) {
+    const g = list[t];
+    for (let d = 0; d < 6; d++) {
+      const j = nb[g * 6 + d];
+      if (j < 0 || blocked[g * 6 + d]) continue;
+      const lj = local.get(j);
+      if (lj === undefined) continue;
+      adj[t * 6 + d] = lj;
+      if (majorLink[g * 6 + d]) { toll[t * 6 + d] = 1; anyToll = true; }
+    }
+  }
+  if (!anyToll) return best ?? labels;
+  const spacing = SQRT3 * R;
+  const fullToll = MAJOR_CROSS_ZONE_RADII * Math.sqrt(scale);
+  // Cube coordinates of the "odd-q" hexagon layout, for free-run distances.
+  const hx = list.map(i => cells[i].q);
+  const hz = list.map(i => cells[i].r - (cells[i].q - (cells[i].q & 1)) / 2);
+  const hexSteps = (a, b) => {
+    const dx = hx[a] - hx[b], dz = hz[a] - hz[b];
+    return Math.max(Math.abs(dx), Math.abs(dz), Math.abs(dx + dz));
+  };
+  if (best) labels.set(best);
+  const D = new Float64Array(k * m);
+  const geo = new Float64Array(m);
+  const doneSrc = new Int32Array(k).fill(-1); // centre cell each row of D was built from
+  let doneToll = -1;
+  // The toll is eased, step by step, only if the zones cannot be made even
+  // enough with it: main roads matter, but not more than a fair workload.
+  let chosen = null, chosenScore = Infinity;
+  for (const ease of MAJOR_TOLL_STEPS) {
+  const tollM = fullToll * ease;
+  let bestGeo = null, bestGeoScore = Infinity;
+  eta = 0.2;
+  for (let it = 0; it < GEO_ITERATIONS; it++) {
+    for (let c = 0; c < k; c++) {
+      // Centre cell: the member nearest the cluster's centre of gravity.
+      let src = -1, sd = Infinity, any = 0, ad = Infinity;
+      for (let i = 0; i < m; i++) {
+        const d = (xs[i] - cx[c]) ** 2 + (ys[i] - cy[c]) ** 2;
+        if (d < ad) { ad = d; any = i; }
+        if (labels[i] === c && d < sd) { sd = d; src = i; }
+      }
+      if (src < 0) src = any;
+      if (doneSrc[c] === src && doneToll === tollM) continue; // centre has not moved
+      doneSrc[c] = src;
+      geo.fill(Infinity);
+      geo[src] = 0;
+      const heap = [[0, src]];
+      while (heap.length) {
+        const [gd, cur] = heapPop(heap);
+        if (gd > geo[cur]) continue;
+        for (let d = 0; d < 6; d++) {
+          const to = adj[cur * 6 + d];
+          if (to < 0) continue;
+          const nd = gd + spacing + (toll[cur * 6 + d] ? tollM : 0);
+          if (nd < geo[to]) { geo[to] = nd; heapPush(heap, [nd, to]); }
+        }
+      }
+      for (let i = 0; i < m; i++) {
+        const straight = Math.hypot(xs[i] - xs[src], ys[i] - ys[src]);
+        const extra = geo[i] === Infinity ? 1e6 : Math.max(0, geo[i] - hexSteps(i, src) * spacing);
+        D[c * m + i] = (straight + extra) ** 2;
+      }
+    }
+    doneToll = tollM;
+    const load = new Float64Array(k), sx = new Float64Array(k), sy = new Float64Array(k), cnt = new Int32Array(k);
+    for (let i = 0; i < m; i++) {
+      let bc = 0, bd = Infinity;
+      for (let c = 0; c < k; c++) {
+        const d = D[c * m + i] - lambda[c];
+        if (d < bd) { bd = d; bc = c; }
+      }
+      labels[i] = bc;
+      load[bc] += es[i]; sx[bc] += xs[i]; sy[bc] += ys[i]; cnt[bc]++;
+    }
+    let score = 0;
+    for (let c = 0; c < k; c++) score = Math.max(score, Math.abs(load[c] - targets[c]) / targets[c]);
+    if (score < bestGeoScore - 1e-9 || (it > GEO_ITERATIONS / 2 && score <= bestGeoScore * 1.05)) {
+      bestGeoScore = Math.min(score, bestGeoScore);
+      bestGeo = Int32Array.from(labels);
+    }
+    for (let c = 0; c < k; c++) {
+      if (cnt[c]) { cx[c] = sx[c] / cnt[c]; cy[c] = sy[c] / cnt[c]; }
+      lambda[c] += eta * scale * Math.max(-1, Math.min(1, (targets[c] - load[c]) / targets[c]));
+    }
+    eta = Math.max(0.05, eta * 0.95);
+  }
+  if (bestGeo && bestGeoScore < chosenScore) { chosen = bestGeo; chosenScore = bestGeoScore; }
+  if (bestGeoScore <= unevenTolerance) { chosen = bestGeo; break; }
+  if (bestGeo) labels.set(bestGeo);
+  }
+  return chosen ?? best ?? labels;
 }
 
 // A cluster is chosen by straight-line distance, so a partial barrier inside
@@ -905,10 +1106,10 @@ function nodeSegments(segs) {
     for (const t of list) {
       if ((t - last) * len < NODE_TOLERANCE_M) continue; // same junction seen twice
       const x = s[0] + (s[2] - s[0]) * t, y = s[1] + (s[3] - s[1]) * t;
-      out.push([px, py, x, y]);
+      out.push([px, py, x, y, s[4], s[5]]);
       px = x; py = y; last = t;
     }
-    out.push([px, py, s[2], s[3]]);
+    out.push([px, py, s[2], s[3], s[4], s[5]]);
   });
   return out;
 }
@@ -984,9 +1185,51 @@ function simplifyLine(pts, tol) {
   return pts.filter((_, i) => keep[i]);
 }
 
+// The street network of one generator run: segments split at junctions and
+// joined into nodes. Built once and reused — the borders are redrawn many
+// times while the workload is evened out, always over the same streets.
+const networkCache = new WeakMap();
+function streetNetwork(rawSegs) {
+  const hit = networkCache.get(rawSegs);
+  if (hit) return hit;
+  const segs = nodeSegments(rawSegs);
+  // Street network: segments joined where their end points meet (within
+  // NODE_TOLERANCE_M, so pieces cut at a tile edge or a junction rejoin).
+  const nodeCells = new Map(); // 1-unit grid cell -> node ids in it
+  const nodeXY = [], nodeAdj = [];
+  const nodeOf = (x, y) => {
+    const gx = Math.floor(x / NODE_TOLERANCE_M), gy = Math.floor(y / NODE_TOLERANCE_M);
+    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iy = gy - 1; iy <= gy + 1; iy++) {
+      for (const id of nodeCells.get(`${ix},${iy}`) ?? []) {
+        if (Math.hypot(nodeXY[id][0] - x, nodeXY[id][1] - y) <= NODE_TOLERANCE_M) return id;
+      }
+    }
+    const id = nodeXY.length;
+    nodeXY.push([x, y]);
+    nodeAdj.push([]);
+    const key = `${gx},${gy}`;
+    if (!nodeCells.has(key)) nodeCells.set(key, []);
+    nodeCells.get(key).push(id);
+    return id;
+  };
+  const segNodes = segs.map(s => {
+    const a = nodeOf(s[0], s[1]), b = nodeOf(s[2], s[3]);
+    if (a !== b) {
+      const len = Math.hypot(s[2] - s[0], s[3] - s[1]);
+      nodeAdj[a].push([b, len, s[4] ?? 1]);
+      nodeAdj[b].push([a, len, s[4] ?? 1]);
+    }
+    return [a, b];
+  });
+  const net = { segs, nodeXY, nodeAdj, segNodes };
+  networkCache.set(rawSegs, net);
+  return net;
+}
+
 function snapCorners(graph, rawSegs, reach, R) {
   const { pos, adj, outer, across } = graph;
-  const segs = nodeSegments(rawSegs);
+  const net = streetNetwork(rawSegs);
+  const segs = net.segs;
   const place = new Map(); // corner key -> snapped [x, y], or null when dropped
   const moved = new Map(); // corner key -> distance moved
   const onSeg = new Map(); // corner key -> index of the segment it sits on
@@ -1038,34 +1281,7 @@ function snapCorners(graph, rawSegs, reach, R) {
   const at = k => place.get(k) ?? pos.get(k);
   const ekey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
 
-  // Street network: segments joined where their end points meet (within
-  // NODE_TOLERANCE_M, so pieces cut at a tile edge or a junction rejoin).
-  const nodeCells = new Map(); // 1-unit grid cell -> node ids in it
-  const nodeXY = [], nodeAdj = [];
-  const nodeOf = (x, y) => {
-    const gx = Math.floor(x / NODE_TOLERANCE_M), gy = Math.floor(y / NODE_TOLERANCE_M);
-    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iy = gy - 1; iy <= gy + 1; iy++) {
-      for (const id of nodeCells.get(`${ix},${iy}`) ?? []) {
-        if (Math.hypot(nodeXY[id][0] - x, nodeXY[id][1] - y) <= NODE_TOLERANCE_M) return id;
-      }
-    }
-    const id = nodeXY.length;
-    nodeXY.push([x, y]);
-    nodeAdj.push([]);
-    const key = `${gx},${gy}`;
-    if (!nodeCells.has(key)) nodeCells.set(key, []);
-    nodeCells.get(key).push(id);
-    return id;
-  };
-  const segNodes = segs.map(s => {
-    const a = nodeOf(s[0], s[1]), b = nodeOf(s[2], s[3]);
-    if (a !== b) {
-      const len = Math.hypot(s[2] - s[0], s[3] - s[1]);
-      nodeAdj[a].push([b, len]);
-      nodeAdj[b].push([a, len]);
-    }
-    return [a, b];
-  });
+  const { nodeXY, nodeAdj, segNodes } = net;
 
   // Chains: corner sequences between anchors (hull corners and corners where
   // three zones meet). Borders that close on themselves become one chain.
@@ -1130,36 +1346,53 @@ function snapCorners(graph, rawSegs, reach, R) {
     // bounds how far the path can wander.
     const limit = 25 * lineLen + 25 * R;
     const da = devXY(pa[0], pa[1]), db = devXY(pb[0], pb[1]);
+    // The search remembers which way it arrived at each junction (a state is
+    // "at node, having come from node"), so that a turn can be charged for.
+    const wa = segs[sa][4] ?? 1, wb = segs[sb][4] ?? 1;
+    const turnCost = TURN_PENALTY_CELLS * R;
+    const cosTurn = Math.cos(TURN_ANGLE);
+    const turns = (p, c, t) => {
+      const ux = c[0] - p[0], uy = c[1] - p[1], vx = t[0] - c[0], vy = t[1] - c[1];
+      const lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+      return lu > 0.5 && lv > 0.5 && (ux * vx + uy * vy) / (lu * lv) < cosTurn;
+    };
+    const N1 = nodeXY.length + 1;
+    const stateOf = (nd, from) => nd * N1 + from + 1; // from = -1: straight from the corner
     const dist = new Map(), prev = new Map(), done = new Set();
     const heap = [];
     for (const nd of segNodes[sa]) {
       const dn = dev(nd);
       if (dn > maxDev) continue;
-      const c = cost(Math.hypot(pa[0] - nodeXY[nd][0], pa[1] - nodeXY[nd][1]), da, dn);
-      if (c < limit && c < (dist.get(nd) ?? Infinity)) { dist.set(nd, c); prev.set(nd, -1); heapPush(heap, [c, nd]); }
+      const c = wa * cost(Math.hypot(pa[0] - nodeXY[nd][0], pa[1] - nodeXY[nd][1]), da, dn);
+      const st = stateOf(nd, -1);
+      if (c < limit && c < (dist.get(st) ?? Infinity)) { dist.set(st, c); prev.set(st, -1); heapPush(heap, [c, nd, -1]); }
     }
     const [t1, t2] = segNodes[sb];
     let end = -1, endCost = limit;
     while (heap.length) {
-      const [cd, cur] = heapPop(heap);
+      const [cd, cur, from] = heapPop(heap);
       if (cd >= endCost) break;
-      if (done.has(cur)) continue;
-      done.add(cur);
+      const st = stateOf(cur, from);
+      if (done.has(st)) continue;
+      done.add(st);
+      const back = from < 0 ? pa : nodeXY[from];
       if (cur === t1 || cur === t2) {
-        const total = cd + cost(Math.hypot(pb[0] - nodeXY[cur][0], pb[1] - nodeXY[cur][1]), dev(cur), db);
-        if (total < endCost) { endCost = total; end = cur; }
+        const total = cd + wb * cost(Math.hypot(pb[0] - nodeXY[cur][0], pb[1] - nodeXY[cur][1]), dev(cur), db)
+          + (turns(back, nodeXY[cur], pb) ? turnCost : 0);
+        if (total < endCost) { endCost = total; end = st; }
       }
-      for (const [to, len] of nodeAdj[cur]) {
-        if (done.has(to)) continue;
+      for (const [to, len, w] of nodeAdj[cur]) {
+        if (to === from) continue; // no doubling back
         const dn = dev(to);
         if (dn > maxDev) continue;
-        const c = cd + cost(len, dev(cur), dn);
-        if (c < endCost && c < (dist.get(to) ?? Infinity)) { dist.set(to, c); prev.set(to, cur); heapPush(heap, [c, to]); }
+        const c = cd + w * cost(len, dev(cur), dn) + (turns(back, nodeXY[cur], nodeXY[to]) ? turnCost : 0);
+        const nx = stateOf(to, cur);
+        if (c < endCost && c < (dist.get(nx) ?? Infinity)) { dist.set(nx, c); prev.set(nx, st); heapPush(heap, [c, to, cur]); }
       }
     }
     if (end < 0) return null;
     const pts = [];
-    for (let c = end; c >= 0; c = prev.get(c)) pts.push(nodeXY[c]);
+    for (let c = end; c >= 0; c = prev.get(c)) pts.push(nodeXY[Math.floor(c / N1)]);
     pts.reverse();
     return pts.filter(p => Math.hypot(p[0] - pa[0], p[1] - pa[1]) > SNAP_MIN_GAP_M
       && Math.hypot(p[0] - pb[0], p[1] - pb[1]) > SNAP_MIN_GAP_M);
@@ -1445,13 +1678,13 @@ function snapCorners(graph, rawSegs, reach, R) {
 // replaces "no street between us" border links with "street between us" ones,
 // provided both zones stay near their effort target and the losing zone stays
 // in one piece. Deterministic; returns the number of cells moved.
-function refineBordersToStreets(cells, nb, blocked, streetLink, zoneTarget) {
+function refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget) {
   const n = cells.length;
   const effort = new Float64Array(zoneTarget.length);
   const size = new Int32Array(zoneTarget.length);
   for (const c of cells) { effort[c.zone] += c.effort; size[c.zone]++; }
   const lo = 1 - REFINE_EFFORT_BAND, hi = 1 + REFINE_EFFORT_BAND;
-  const linkCost = (i, d) => (streetLink[i * 6 + d] || blocked[i * 6 + d] ? STREET_BORDER_COST : 1);
+  const linkCost = (i, d) => (majorLink[i * 6 + d] || blocked[i * 6 + d] ? MAJOR_BORDER_COST : streetLink[i * 6 + d] ? STREET_BORDER_COST : 1);
   let moves = 0;
   for (let pass = 0; pass < REFINE_PASSES; pass++) {
     let changed = 0;

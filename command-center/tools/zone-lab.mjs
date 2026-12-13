@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as turf from '@turf/turf';
-import { cellZones } from '../src/zones/cellZones.js';
+const { cellZones } = await import(process.env.ZONE_GEN ?? '../src/zones/cellZones.js');
 import { gridZones } from '../src/zones/grid.js';
 // Lab-only numbering (north to south, then west to east). The app's own
 // orderZonesForNumbering lives in subdivider.js, which plain Node cannot load
@@ -27,6 +27,8 @@ const TILE_SIZE_DEG = 0.05;
 
 // Hand-drawn test boundaries, picked for the failure cases in docs/HANDOFF.md.
 const CASES = [
+  { name: 'Pico-Robertson / Beverly Hills grid (test search 2026-12-12, approx.)', count: 20, ring: [
+    [-118.3995, 34.0445], [-118.3685, 34.0445], [-118.3685, 34.0765], [-118.3995, 34.0765], [-118.3995, 34.0445]] },
   { name: 'Beverly Hills + LA Country Club (streetless golf course)', count: 35, ring: [
     [-118.4290, 34.0610], [-118.4050, 34.0570], [-118.3840, 34.0625], [-118.3800, 34.0790],
     [-118.3920, 34.0900], [-118.4130, 34.0885], [-118.4300, 34.0800], [-118.4290, 34.0610]] },
@@ -43,6 +45,7 @@ const CASES = [
 
 const BARRIER_HIGHWAYS = new Set(['motorway', 'trunk']);
 const BARRIER_WATERWAYS = new Set(['river', 'canal']);
+const MAJOR_HIGHWAYS = new Set(['primary', 'secondary']);
 const NOT_WALKED = new Set(['motorway', 'motorway_link', 'trunk', 'trunk_link']);
 
 function loadStreets(boundary) {
@@ -60,7 +63,7 @@ function loadStreets(boundary) {
   }
   const streetLines = [], barrierLines = [];
   for (const el of ways.values()) {
-    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), { highway: el.tags?.highway, waterway: el.tags?.waterway });
+    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), { highway: el.tags?.highway, waterway: el.tags?.waterway, major: MAJOR_HIGHWAYS.has(el.tags?.highway) });
     const hw = el.tags?.highway, ww = el.tags?.waterway;
     const tunnel = el.tags?.tunnel && el.tags.tunnel !== 'no';
     if ((BARRIER_HIGHWAYS.has(hw) || BARRIER_WATERWAYS.has(ww)) && !tunnel) barrierLines.push(line);
@@ -156,7 +159,25 @@ function edgeOnStreetPct(zones, boundary, distToLine) {
 const median = a => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
 const iq = poly => { const p = turf.length(turf.polygonToLine(poly), { units: 'meters' }); return p ? (4 * Math.PI * turf.area(poly)) / (p * p) : 0; };
 
-function measure(zones, boundary, streetPts, barrierPts, distToLine) {
+// Corners per zone: outline turns sharper than 30 degrees (after dropping
+// points within 2 m of a straight line).
+function turnsOf(zone) {
+  let s = zone;
+  try { s = turf.simplify(zone, { tolerance: 0.00002, highQuality: true }); } catch { s = zone; }
+  let turns = 0;
+  for (const poly of (s.geometry.type === 'MultiPolygon' ? s.geometry.coordinates : [s.geometry.coordinates])) {
+    for (const ring of poly) {
+      const m = ring.length - 1;
+      for (let i = 0; i < m; i++) {
+        const b1 = turf.bearing(ring[(i + m - 1) % m], ring[i]), b2 = turf.bearing(ring[i], ring[(i + 1) % m]);
+        if (Math.abs(((b2 - b1 + 540) % 360) - 180) > 30) turns++;
+      }
+    }
+  }
+  return turns;
+}
+
+function measure(zones, boundary, streetPts, barrierPts, distToLine, majorPts = []) {
   const area = turf.area(boundary);
   const covered = zones.reduce((s, z) => s + turf.area(z), 0);
   let overlap = 0;
@@ -189,8 +210,22 @@ function measure(zones, boundary, streetPts, barrierPts, distToLine) {
     try { core = turf.buffer(z, -0.06, { units: 'kilometers' }); } catch { core = null; }
     if (core && turf.area(core) > 0 && metersInside(core, barrierPts) >= 150) straddling++;
   });
+  // Main road (primary/secondary) running through a zone's interior, more
+  // than 40 m from its own edge.
+  let majorInside = 0, cutByMajor = 0;
+  zones.forEach(z => {
+    let core = null;
+    try { core = turf.buffer(z, -0.04, { units: 'kilometers' }); } catch { core = null; }
+    const m = core && turf.area(core) > 0 ? metersInside(core, majorPts) : 0;
+    majorInside += m;
+    if (m >= 150) cutByMajor++;
+  });
   return {
     zones: zones.length,
+    majorInsideM: Math.round(majorInside),
+    cutByMajor,
+    turnsPerZone: +(zones.reduce((t, z) => t + turnsOf(z), 0) / zones.length).toFixed(1),
+    iqMin: +Math.min(...iqs).toFixed(3),
     coveragePct: +(100 * covered / area).toFixed(2),
     overlapM2: Math.round(overlap),
     multipart: zones.filter(z => z.geometry.type === 'MultiPolygon').length,
@@ -206,11 +241,13 @@ function measure(zones, boundary, streetPts, barrierPts, distToLine) {
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
 const view = [];
-for (const c of CASES) {
+const ONLY = (process.env.LAB_ONLY ?? '').split(',').filter(Boolean).map(Number);
+for (const c of CASES.filter((_, i) => !ONLY.length || ONLY.includes(i))) {
   const boundary = turf.polygon([c.ring]);
   const { streetLines, barrierLines, missing } = loadStreets(boundary);
   const streetPts = samplePoints(streetLines, 15);
   const barrierPts = samplePoints(barrierLines, 15);
+  const majorPts = samplePoints(streetLines.filter(l => l.properties.major), 15);
   console.log(`\n=== ${c.name} — ${(turf.area(boundary) / 1e6).toFixed(1)} km², ${c.count} zones requested`);
   console.log(`    ${streetLines.length} street ways, ${barrierLines.length} barrier ways${missing ? `, ${missing} TILES MISSING` : ''}`);
 
@@ -228,9 +265,9 @@ for (const c of CASES) {
   const distToLine = nearestLineIndex([...streetLines, ...barrierLines], boundary);
 
   const rows = {
-    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts, distToLine) },
-    'cells, hexagon edges': { ms: hexMs, ...measure(hexOrdered, boundary, streetPts, barrierPts, distToLine) },
-    'cells, street edges': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts, distToLine) },
+    'grid (live)': { ms: gridMs, ...measure(grid, boundary, streetPts, barrierPts, distToLine, majorPts) },
+    'cells, hexagon edges': { ms: hexMs, ...measure(hexOrdered, boundary, streetPts, barrierPts, distToLine, majorPts) },
+    'cells, street edges': { ms: cellMs, ...measure(cellOrdered, boundary, streetPts, barrierPts, distToLine, majorPts) },
   };
   console.table(rows);
   console.log('    cell stats:', JSON.stringify(cell.stats));

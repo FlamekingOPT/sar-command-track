@@ -1,4 +1,4 @@
-import { collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp, orderBy, query } from 'firebase/firestore';
+import { collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot, serverTimestamp, orderBy, query, where } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage } from './config';
 
@@ -36,4 +36,30 @@ export function watchFeedback(cb) {
   return onSnapshot(query(feedbackCol, orderBy('createdAt', 'desc')), snap =>
     cb(snap.docs.map(d => ({ id: d.id, ...d.data() })))
   );
+}
+
+// Zone notes (test version) share this collection, tagged kind: 'zone-note' —
+// no rules change needed. `note` comes from search/zoneNotes.js
+// (buildZoneNoteDoc): geometry and context are already JSON strings.
+export async function createZoneNote(note) {
+  const ref = await addDoc(feedbackCol, { ...note, createdAt: serverTimestamp() });
+  return ref.id;
+}
+
+// `fields` comes from zoneNoteEdit (comment/description/title/tag) or is a
+// plain { status }.
+export async function updateZoneNote(noteId, fields) {
+  await updateDoc(doc(db, 'feedback', noteId), fields);
+}
+
+export async function deleteZoneNote(noteId) {
+  await deleteDoc(doc(db, 'feedback', noteId));
+}
+
+// One equality filter only (kind is checked here, not in the query) so no
+// composite index is needed. Raw docs: the caller parses geometry/context.
+export function watchZoneNotes(searchId, cb, onError) {
+  return onSnapshot(query(feedbackCol, where('searchId', '==', searchId)), snap =>
+    cb(snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(d => d.kind === 'zone-note')),
+  onError);
 }

@@ -21,7 +21,9 @@ export function FeedbackPage({ onBack, onLogout }) {
     await deleteFeedback(report.id);
   }
 
-  const visible = reports.filter(r => filter === 'all' || r.type === filter);
+  // Zone notes (test version) share the feedback collection but are not
+  // tester reports — they have their own panel on the search map.
+  const visible = reports.filter(r => r.kind !== 'zone-note' && (filter === 'all' || r.type === filter));
 
   return (
     // Fixed header + independently scrolling body — not a sticky header

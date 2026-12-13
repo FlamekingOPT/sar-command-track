@@ -11,6 +11,9 @@ const BARRIER_HIGHWAYS = new Set(['motorway', 'trunk']);
 const BARRIER_WATERWAYS = new Set(['river', 'canal']);
 // Roads nobody searches on foot: they wall zones off but add no workload.
 const NOT_WALKED = new Set(['motorway', 'motorway_link', 'trunk', 'trunk_link']);
+// Main roads: walked like any street, but a team should not have to cross one
+// inside its zone, so the generator prefers them as zone borders.
+export const MAJOR_HIGHWAYS = new Set(['primary', 'secondary']);
 
 // Same split the offline zone lab uses (tools/zone-lab.mjs), so lab results
 // and test-site results are comparable.
@@ -22,7 +25,7 @@ export function classifyForCells(elements) {
     const hw = el.tags?.highway;
     const ww = el.tags?.waterway;
     if (!hw && !ww) continue;
-    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]));
+    const line = turf.lineString(el.geometry.map(p => [p.lon, p.lat]), MAJOR_HIGHWAYS.has(hw) ? { major: true } : {});
     const tunnel = el.tags?.tunnel && el.tags.tunnel !== 'no';
     if ((BARRIER_HIGHWAYS.has(hw) || BARRIER_WATERWAYS.has(ww)) && !tunnel) barrierLines.push(line);
     if (hw && !NOT_WALKED.has(hw)) streetLines.push(line);

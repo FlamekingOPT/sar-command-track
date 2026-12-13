@@ -14,7 +14,7 @@ const STATUS_COLORS = {
   in_progress: '#f59e0b', searched: '#22c55e', needs_re_search: '#ef4444',
 };
 
-export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinClick }, ref) {
+export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinClick, noteDrawType = null, onNoteDrawn, onNoteDrawCancelled, zoneNotes = null, onNoteClick }, ref) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const drawRef = useRef(null);
@@ -55,6 +55,19 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   useEffect(() => { onZoneDeletedRef.current = onZoneDeleted; }, [onZoneDeleted]);
   useEffect(() => { zoneEditIdRef.current = zoneEditId; }, [zoneEditId]);
   useEffect(() => { zonesRef.current = zones; }, [zones]);
+
+  // Zone notes (test version only — the parent never sets these props on the
+  // live build). noteDrawType is 'polygon' | 'line' | 'point' while a note is
+  // being drawn with the same Draw instance boundaries use; the ref lets the
+  // once-bound draw.create handler tell a note from a new boundary.
+  const noteDrawTypeRef = useRef(noteDrawType);
+  const onNoteDrawnRef = useRef(onNoteDrawn);
+  const onNoteDrawCancelledRef = useRef(onNoteDrawCancelled);
+  const onNoteClickRef = useRef(onNoteClick);
+  useEffect(() => { noteDrawTypeRef.current = noteDrawType; }, [noteDrawType]);
+  useEffect(() => { onNoteDrawnRef.current = onNoteDrawn; }, [onNoteDrawn]);
+  useEffect(() => { onNoteDrawCancelledRef.current = onNoteDrawCancelled; }, [onNoteDrawCancelled]);
+  useEffect(() => { onNoteClickRef.current = onNoteClick; }, [onNoteClick]);
 
   useEffect(() => {
     const map = new mapboxgl.Map({
@@ -180,15 +193,80 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         },
         paint: { 'text-color': '#991b1b', 'text-halo-color': '#ffffff', 'text-halo-width': 1.5 } });
 
+      // Zone notes overlay (test version only; stays empty on the live build).
+      // Own sources, separate from zones and from Draw: the drawn shapes, plus
+      // one numbered marker per note.
+      map.addSource('zone-notes', { type: 'geojson', data: turf.featureCollection([]) });
+      map.addLayer({ id: 'zone-notes-fill', type: 'fill', source: 'zone-notes',
+        filter: ['==', ['geometry-type'], 'Polygon'],
+        paint: { 'fill-color': '#f97316', 'fill-opacity': 0.12 } });
+      map.addLayer({ id: 'zone-notes-line', type: 'line', source: 'zone-notes',
+        filter: ['!=', ['geometry-type'], 'Point'],
+        paint: {
+          'line-color': '#ea580c',
+          'line-width': ['case', ['get', 'selected'], 5, 3],
+          'line-opacity': ['case', ['get', 'resolved'], 0.45, 1],
+          'line-dasharray': [2, 2],
+        } });
+      map.addLayer({ id: 'zone-notes-point', type: 'circle', source: 'zone-notes',
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: {
+          'circle-radius': 17, 'circle-color': '#f97316', 'circle-opacity': 0.2,
+          'circle-stroke-width': 2, 'circle-stroke-color': '#ea580c',
+        } });
+      map.addSource('zone-note-markers', { type: 'geojson', data: turf.featureCollection([]) });
+      map.addLayer({ id: 'zone-notes-marker', type: 'circle', source: 'zone-note-markers',
+        paint: {
+          'circle-radius': ['case', ['get', 'selected'], 14, 11],
+          'circle-color': ['case', ['get', 'resolved'], '#9ca3af', '#ea580c'],
+          'circle-stroke-width': 2, 'circle-stroke-color': '#ffffff',
+        } });
+      map.addLayer({ id: 'zone-notes-number', type: 'symbol', source: 'zone-note-markers',
+        layout: {
+          'text-field': ['get', 'number'],
+          'text-size': 12,
+          'text-font': ['DIN Offc Pro Medium', 'Arial Unicode MS Regular'],
+          'text-allow-overlap': true,
+          'text-ignore-placement': true,
+        },
+        paint: { 'text-color': '#ffffff' } });
+
       setMapLoaded(true); // sources + layers now exist — let the data effects push
     });
 
     // No deleteAll after create: the boundaries/editable sync effect below
     // reconciles Draw against the boundaries prop (stable feature ids make
     // the echo-back idempotent); deleting here would wipe other boundaries.
+    // True for the rest of the click that finished a note drawing, so that
+    // same click does not also select the zone (or note) underneath it.
+    let noteJustDrawn = false;
     map.on('draw.create', e => {
-      onFeatureDrawnRef.current?.(e.features[0]);
+      const feature = e.features[0];
+      if (noteDrawTypeRef.current) {
+        // A zone note, not a boundary. Cleared first so the mode change Draw
+        // fires right after this is not read as a cancelled drawing, and the
+        // feature is taken straight back out of Draw — it must never linger
+        // there looking like an editable boundary.
+        noteDrawTypeRef.current = null;
+        noteJustDrawn = true;
+        setTimeout(() => { noteJustDrawn = false; }, 0);
+        try { draw.delete(String(feature.id)); } catch { /* already gone */ }
+        onNoteDrawnRef.current?.(feature.geometry);
+        return;
+      }
+      onFeatureDrawnRef.current?.(feature);
     });
+    // A note drawing that ends without a feature (Escape, trash, or too few
+    // points) leaves Draw back in simple_select: tell the parent so its
+    // "drawing…" state does not stick. Escape/trash announce the mode change;
+    // a too-short shape is dropped silently, hence the check after each click.
+    const noteDrawDropped = () => {
+      if (!noteDrawTypeRef.current || draw.getMode() !== 'simple_select') return;
+      noteDrawTypeRef.current = null;
+      onNoteDrawCancelledRef.current?.();
+    };
+    map.on('draw.modechange', noteDrawDropped);
+    map.on('click', () => { if (noteDrawTypeRef.current) setTimeout(noteDrawDropped, 0); });
     map.on('draw.update', e => {
       for (const f of e.features) {
         const id = String(f.id);
@@ -229,6 +307,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
 
     map.on('click', 'zones-fill', e => {
       if (pinDropModeRef.current) return; // dropping a pin takes priority over zone selection
+      if (noteDrawTypeRef.current || noteJustDrawn) return; // clicks are drawing a zone note
       const hit = e.features?.[0];
       if (hit) onZoneClickRef.current?.(hit.properties.id);
     });
@@ -245,6 +324,21 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     });
     map.on('mouseleave', 'command-pins-dot', () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
 
+    // Zone notes open from their outline or numbered marker, not their fill —
+    // an area note can cover many zones and must not swallow clicks on them.
+    for (const layer of ['zone-notes-line', 'zone-notes-point', 'zone-notes-marker']) {
+      map.on('click', layer, e => {
+        if (pinDropModeRef.current || noteDrawTypeRef.current || noteJustDrawn) return;
+        if (drawModeRef.current !== 'idle' || zoneEditIdRef.current) return;
+        const hit = e.features?.[0];
+        if (hit) onNoteClickRef.current?.(hit.properties.id);
+      });
+    }
+    map.on('mouseenter', 'zone-notes-marker', () => {
+      if (!pinDropModeRef.current && !noteDrawTypeRef.current) map.getCanvas().style.cursor = 'pointer';
+    });
+    map.on('mouseleave', 'zone-notes-marker', () => { map.getCanvas().style.cursor = pinDropModeRef.current ? 'crosshair' : ''; });
+
     // Plain map click (not tied to a layer) so dropping a pin works anywhere,
     // including empty water/unmapped areas that have no zones-fill feature.
     // Boundary drawing and zone reshaping both put Mapbox Draw in an active
@@ -254,7 +348,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     // to whichever of those is active.
     map.on('click', e => {
       if (!pinDropModeRef.current) return;
-      if (drawModeRef.current !== 'idle' || zoneEditIdRef.current) return;
+      if (drawModeRef.current !== 'idle' || zoneEditIdRef.current || noteDrawTypeRef.current) return;
       onPinDropRef.current?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
     });
 
@@ -279,8 +373,12 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   useEffect(() => {
     const draw = drawRef.current;
     if (!draw || zoneEditId) return; // reshaping owns Draw's mode
+    if (noteDrawType) {
+      draw.changeMode({ polygon: 'draw_polygon', line: 'draw_line_string', point: 'draw_point' }[noteDrawType] ?? 'simple_select');
+      return;
+    }
     draw.changeMode(drawMode === 'idle' ? 'simple_select' : 'draw_polygon');
-  }, [drawMode, zoneEditId]);
+  }, [drawMode, zoneEditId, noteDrawType]);
 
   // Boundaries live INSIDE Mapbox Draw while editable (giving click-to-select
   // and vertex editing for free); on completed searches they render read-only
@@ -303,6 +401,11 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     const map = mapRef.current;
     const draw = drawRef.current;
     if (!map || !draw || !mapLoaded) return;
+    // draw.set drops Draw back to simple_select, which would throw away a
+    // zone note half-way through being drawn (a zones snapshot arriving is
+    // enough to get here). Wait; this re-runs when the note drawing ends, and
+    // the draw.set below then also clears anything the note left behind.
+    if (noteDrawType) return;
     const editingZone = zoneEditId ? zonesRef.current.find(z => z.id === zoneEditId) : null;
     if (editingZone?.polygon) {
       // Reshaping puts ONLY that zone in Draw: boundaries drop to the read-only
@@ -333,7 +436,7 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
         boundaries.map(b => ({ type: 'Feature', geometry: b.geometry, properties: {} }))
       ));
     }
-  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds]);
+  }, [boundaries, editable, mapLoaded, zoneEditId, unlockedBoundaryIds, noteDrawType]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -406,6 +509,13 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       valid ? [turf.point([commandBase.lng, commandBase.lat], { address: commandBase.address ?? '' })] : []
     ));
   }, [commandBase, mapLoaded]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    map.getSource('zone-notes')?.setData(zoneNotes?.shapes ?? turf.featureCollection([]));
+    map.getSource('zone-note-markers')?.setData(zoneNotes?.labels ?? turf.featureCollection([]));
+  }, [zoneNotes, mapLoaded]);
 
   useEffect(() => {
     const map = mapRef.current;

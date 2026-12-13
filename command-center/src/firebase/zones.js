@@ -1,4 +1,4 @@
-import { collection, doc, deleteDoc, getDocs, updateDoc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
+import { collection, doc, deleteDoc, getDoc, getDocs, updateDoc, onSnapshot, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { db } from './config';
 
 const zonesCol = (searchId, dayId) =>
@@ -44,10 +44,23 @@ export async function deleteZonesForBoundary(searchId, dayId, boundaryId) {
 // Reshaping a zone touches only its own geometry — neighbours, numbering and
 // any searcher already assigned to it stay as they are. Stored as a JSON
 // string to match createZones (Firestore has no nested-array type).
-export async function updateZonePolygon(searchId, dayId, zoneId, polygon) {
-  await updateDoc(doc(db, 'searches', searchId, 'days', dayId, 'zones', zoneId), {
-    polygon: JSON.stringify(polygon),
-  });
+//
+// previousPolygon (optional, test version only): the zone's shape before this
+// edit. The first time a zone is reshaped it is kept as `generatedPolygon`
+// (JSON string, same as `polygon`) with `reshapedAt`, so the generator's
+// original output can be compared with what command changed it to. Later
+// reshapes leave generatedPolygon alone.
+export async function updateZonePolygon(searchId, dayId, zoneId, polygon, previousPolygon = null) {
+  const ref = doc(db, 'searches', searchId, 'days', dayId, 'zones', zoneId);
+  const fields = { polygon: JSON.stringify(polygon) };
+  if (previousPolygon) {
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data().generatedPolygon === undefined) {
+      fields.generatedPolygon = JSON.stringify(previousPolygon);
+      fields.reshapedAt = serverTimestamp();
+    }
+  }
+  await updateDoc(ref, fields);
 }
 
 export async function deleteZone(searchId, dayId, zoneId) {

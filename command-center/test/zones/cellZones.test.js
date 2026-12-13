@@ -179,4 +179,60 @@ describe('cellZones', () => {
     expect(stats.multipart).toBe(0);
     expect(zones.every(z => z.geometry.type === 'Polygon')).toBe(true);
   });
+
+  // Metres of the given vertical line lying well inside zones (more than
+  // 60 m from the zone's own west/east edge).
+  function lineInsideZones(zones, lng) {
+    const pad = 60 / 92000;
+    let total = 0;
+    for (const z of zones) {
+      const [w, s0, e, n0] = turf.bbox(z);
+      if (lng - w > pad && e - lng > pad) {
+        const cut = turf.lineIntersect(z, turf.lineString([[lng, S - 0.01], [lng, N + 0.01]])).features.map(f => f.geometry.coordinates[1]);
+        if (cut.length >= 2) total += (Math.max(...cut) - Math.min(...cut)) * 110574;
+        else total += (n0 - s0) * 110574;
+      }
+    }
+    return total;
+  }
+
+  describe('main roads', () => {
+    // A main road a little off-centre: an even split would not put a border on it.
+    const roadLng = W + (E - W) * 0.5625; // on the 9th of 16 street lines
+    const road = turf.lineString([[roadLng, S], [roadLng, N]], { major: true });
+    const withRoad = [...streets, road];
+
+    it('keeps a main road on zone borders instead of inside zones', () => {
+      const ignored = cellZones(square, 12, { streetLines: withRoad, mainRoads: 'off' });
+      const held = cellZones(square, 12, { streetLines: withRoad });
+      expect(lineInsideZones(held.zones, roadLng)).toBeLessThan(lineInsideZones(ignored.zones, roadLng) * 0.5);
+      expect(held.stats.majorInsideM).toBeLessThan(600); // of a 2 km road
+      expect(ignored.stats.majorInsideM).toBe(0); // 'off' does not even look for them
+    });
+
+    it('still returns every zone, gap-free, and reasonably even', () => {
+      const { zones } = cellZones(square, 12, { streetLines: withRoad });
+      expect(zones).toHaveLength(12);
+      const covered = zones.reduce((t, z) => t + turf.area(z), 0);
+      expect(covered / turf.area(square)).toBeGreaterThan(0.999);
+      expect(overlapArea(zones) / turf.area(square)).toBeLessThan(1e-6);
+      const efforts = zones.map(z => z.properties.effort);
+      expect(Math.max(...efforts) / Math.min(...efforts)).toBeLessThan(1.6);
+    });
+
+    it('is deterministic with main roads', () => {
+      const a = cellZones(square, 12, { streetLines: withRoad }).zones.map(z => JSON.stringify(z.geometry));
+      const b = cellZones(square, 12, { streetLines: withRoad }).zones.map(z => JSON.stringify(z.geometry));
+      expect(a).toEqual(b);
+    });
+  });
+
+  it('reports the scorecard numbers', () => {
+    const { stats } = cellZones(square, 12, { streetLines: streets });
+    for (const key of ['majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
+      expect(typeof stats[key]).toBe('number');
+    }
+    expect(stats.shapeWorst).toBeGreaterThan(0.2);
+    expect(stats.shapeMedian).toBeLessThanOrEqual(1);
+  });
 });

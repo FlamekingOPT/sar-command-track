@@ -15,6 +15,9 @@ import { createPin, deletePin, watchPins } from '../firebase/pins';
 import { createMessage, watchMessages } from '../firebase/messages';
 import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
+import { watchZoneNotes } from '../firebase/feedback';
+import { ZoneNotesPanel } from './ZoneNotesPanel';
+import { parseZoneNote, numberZoneNotes, zoneNotesToFeatures, generatorInfoFromNotice } from './zoneNotes';
 
 const DAY_ID = 'day-1';
 // TEST VERSION switch. Only a build made with VITE_ZONE_TEST=1 (the preview
@@ -30,6 +33,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [zoneCount, setZoneCount] = useState(25);
   const [zoneMethod, setZoneMethod] = useState(ZONE_TEST ? 'cells' : 'grid');
   const [generateNotice, setGenerateNotice] = useState('');
+  // TEST VERSION: how hard the cell generator holds zone borders to main roads.
+  const [mainRoads, setMainRoads] = useState('balanced');
   const [generatingZones, setGeneratingZones] = useState(false);
   const [generatingStatus, setGeneratingStatus] = useState('');
   const [generateError, setGenerateError] = useState('');
@@ -53,6 +58,69 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [savingCommandBase, setSavingCommandBase] = useState(false);
   const [boundariesUnlocked, setBoundariesUnlocked] = useState(false);
   const mapRef = useRef(null);
+
+  // ── Zone notes (TEST VERSION only; everything here is inert unless
+  // ZONE_TEST) — draw an area/line/point and comment on the generated zones.
+  const [showZoneNotes, setShowZoneNotes] = useState(false);
+  const [zoneNotes, setZoneNotes] = useState([]);
+  const [noteDrawType, setNoteDrawType] = useState(null); // 'polygon' | 'line' | 'point' while drawing
+  const [pendingNoteGeometry, setPendingNoteGeometry] = useState(null); // drawn, comment not saved yet
+  const [selectedNoteId, setSelectedNoteId] = useState(null);
+  const [showResolvedNotes, setShowResolvedNotes] = useState(false);
+
+  useEffect(() => {
+    if (!ZONE_TEST) return;
+    return watchZoneNotes(
+      searchId,
+      stored => setZoneNotes(numberZoneNotes(stored.map(parseZoneNote))),
+      err => console.error('watchZoneNotes failed:', err),
+    );
+  }, [searchId]);
+
+  const zoneNoteFeatures = useMemo(() => {
+    if (!ZONE_TEST || !showZoneNotes) return null;
+    // The shape just drawn has already left Draw; keep it on the overlay while
+    // its comment is being typed.
+    const pending = pendingNoteGeometry ? [{ id: 'pending', number: '+', status: 'new', geometry: pendingNoteGeometry }] : [];
+    return zoneNotesToFeatures([...zoneNotes, ...pending], {
+      showResolved: showResolvedNotes,
+      selectedId: pendingNoteGeometry ? 'pending' : selectedNoteId,
+    });
+  }, [showZoneNotes, zoneNotes, pendingNoteGeometry, showResolvedNotes, selectedNoteId]);
+
+  // Draw can only do one job at a time: a note drawing gives way to boundary
+  // drawing, zone reshaping and pin dropping.
+  useEffect(() => {
+    if (noteDrawType && (drawMode !== 'idle' || zoneEditId || pinDropMode)) setNoteDrawType(null);
+  }, [noteDrawType, drawMode, zoneEditId, pinDropMode]);
+
+  function handleToggleZoneNotes() {
+    setNoteDrawType(null);
+    setPendingNoteGeometry(null);
+    setSelectedNoteId(null);
+    setShowZoneNotes(s => !s);
+  }
+
+  function handleNoteDrawType(type) {
+    setDrawMode('idle');
+    setZoneEditId(null);
+    setPinDropMode(false);
+    setPendingNoteGeometry(null);
+    setSelectedNoteId(null);
+    setNoteDrawType(current => (current === type ? null : type));
+  }
+
+  function handleNoteDrawn(geometry) {
+    setNoteDrawType(null);
+    setPendingNoteGeometry(geometry);
+  }
+
+  function handleSelectNote(noteId, { fly = false } = {}) {
+    setSelectedNoteId(noteId);
+    const note = fly ? zoneNotes.find(n => n.id === noteId) : null;
+    if (note?.geometry) mapRef.current?.flyToZone({ polygon: note.geometry });
+  }
+  // ── end zone notes
 
   useEffect(() => {
     if (!showFeedback) return;
@@ -111,7 +179,10 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     }
     setZoneEditError('');
     try {
-      await updateZonePolygon(searchId, DAY_ID, id, result.geometry);
+      // Test version: the first reshape also keeps the generator's original
+      // shape on the zone (generatedPolygon), for comparing against the edit.
+      const previous = ZONE_TEST ? zones.find(z => z.id === id)?.polygon ?? null : null;
+      await updateZonePolygon(searchId, DAY_ID, id, result.geometry, previous);
     } catch (err) {
       console.error('handleZoneReshaped failed:', err);
       setZoneEditError('Could not save the new shape — check your connection.');
@@ -305,7 +376,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           setGeneratingStatus('Building zones…');
           await new Promise(resolve => setTimeout(resolve, 0)); // let the status paint
           const started = performance.now();
-          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells' });
+          const { zones: made, stats } = cellZones(t.feature, alloc[i], { ...inputs, snapToStreets: zoneMethod === 'cells', mainRoads });
           for (const z of made) {
             // A zone in several pieces is saved as one zone per piece, so
             // every stored zone stays a plain Polygon like the grid's.
@@ -319,6 +390,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
             + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
             + `${stats.compartments} compartments, `
+            + `main roads ${mainRoads}: ${stats.zonesCutByMajor} zones have a main road inside (~${stats.majorInsideM} m), `
+            + `${stats.turnsPerZone} corners per zone, thinnest zone shape ${stats.shapeWorst} (floor 0.36, ${stats.zonesBelowShapeFloor} below), `
             + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
             + `${Math.round(performance.now() - started)} ms`
             + (inputs.fromMapbox ? ', street data from Mapbox' : '')
@@ -510,6 +583,16 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
                 <option value="grid">Current: plain grid (live)</option>
               </select>
             )}
+            {ZONE_TEST && zoneMethod === 'cells' && (
+              <select
+                value={mainRoads} onChange={e => setMainRoads(e.target.value)}
+                title="Test version only: how hard zone borders hold to main roads. Strict = fewer main roads inside zones, less even workload."
+                style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
+                <option value="balanced">Main roads: balanced</option>
+                <option value="strict">Main roads: strict</option>
+                <option value="off">Main roads: ignore</option>
+              </select>
+            )}
             <button
               onClick={handleGenerateZones}
               disabled={generatingZones}
@@ -555,6 +638,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             not gated by readOnly, reporting isn't a mutation of the search
             itself, and a completed search can still have something worth
             flagging. */}
+        {ZONE_TEST && (
+          <button onClick={handleToggleZoneNotes} style={{ background: showZoneNotes ? '#ea580c' : '#334155', padding: '4px 12px' }}>
+            ✍ Zone notes{zoneNotes.some(n => n.status !== 'resolved') ? ` (${zoneNotes.filter(n => n.status !== 'resolved').length})` : ''}
+          </button>
+        )}
         <button onClick={() => setShowFeedback(s => !s)} style={{ background: showFeedback ? '#7c3aed' : '#334155', padding: '4px 12px' }}>
           🐛 Report Issue
         </button>
@@ -585,7 +673,31 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             pinDropMode={pinDropMode}
             onPinDrop={handlePinDrop}
             onPinClick={handlePinClick}
+            noteDrawType={ZONE_TEST && showZoneNotes ? noteDrawType : null}
+            onNoteDrawn={handleNoteDrawn}
+            onNoteDrawCancelled={() => setNoteDrawType(null)}
+            zoneNotes={zoneNoteFeatures}
+            onNoteClick={handleSelectNote}
           />
+          {ZONE_TEST && showZoneNotes && (
+            <ZoneNotesPanel
+              notes={zoneNotes}
+              snapshot={{
+                searchId, searchName, dayId: DAY_ID, zones, boundaries,
+                zoneCountRequested: zoneCount, zoneMethod, mainRoads,
+                generatorInfo: generatorInfoFromNotice(generateNotice),
+              }}
+              drawType={noteDrawType}
+              onDrawTypeChange={handleNoteDrawType}
+              pendingGeometry={pendingNoteGeometry}
+              onPendingDone={() => setPendingNoteGeometry(null)}
+              selectedNoteId={selectedNoteId}
+              onSelectNote={handleSelectNote}
+              showResolved={showResolvedNotes}
+              onShowResolvedChange={setShowResolvedNotes}
+              onClose={handleToggleZoneNotes}
+            />
+          )}
           {pendingPinLocation && (
             <PinForm
               location={pendingPinLocation}
