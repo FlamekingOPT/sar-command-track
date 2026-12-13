@@ -1,10 +1,10 @@
 # SAR Command & Track — Handoff
 
-## 2026-12-12 — Pin ledger + mobile command layout, deployed from feature branch (NOT on master)
+## 2026-12-12 — Pin ledger + mobile command layout, deployed + merged to master
 
 - **Built** from tester feedback: pin ledger (Zones | Pins tab; command can delete searcher finds) on `feature/pin-ledger`, and phone/tablet layout (☰ menu, bottom-sheet zone panel, tap-to-draw mode bar) on `feature/mobile-command` (contains pin-ledger). Phone layout shows when width < 1024px or the device is touch-only. Specs/plans in `docs/superpowers/`.
 - **Deployed** `hosting:command-center` only, from `feature/mobile-command`; live bundle `index-D05lwHou.js` verified. Searcher app and rules untouched.
-- ⚠️ **Live is ahead of master.** Merge `feature/mobile-command` into master before anyone deploys from master, or the next master deploy rolls back pin ledger + mobile.
+- **Merged** into master as `5852a27` and pushed, same day — master matches what's live.
 - Street tiles: live had none (404 — likely lost in the 2026-11-09 deploy); this deploy restored the 156 basin tiles. County tiles (702) still not on this machine.
 - Also fixed: volunteers listener now waits for sign-in (was permission-denied on live).
 - Deferred minors (from final review): sheet covers Mapbox logo (terms want it visible); mode bar wraps to 2 rows on phones; banner/mode bar cover geocoder; pin tap while drawing pops sheet; snap-to-lines feedback item is being worked on separately.
