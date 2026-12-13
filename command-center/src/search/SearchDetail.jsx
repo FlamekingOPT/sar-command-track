@@ -607,7 +607,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
                 value={mainRoads} onChange={e => setMainRoads(e.target.value)}
                 title="Test version only: how uneven zone workloads may get in exchange for keeping zone borders on main roads. The generator holds main roads as hard as it can within this limit."
                 style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
-                <option value="balanced">Uneven up to 1.5×</option>
+                <option value="balanced">Uneven up to 1.7×</option>
                 <option value="strict">Uneven up to 2×</option>
                 <option value="off">Main roads: ignore</option>
               </select>

@@ -98,7 +98,9 @@ export const MAIN_ROAD_PROFILES = [
   { name: 'gentle', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'even', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.85, high: 1.15, straighten: [0.93, 1.07] },
 ];
-export const DEFAULT_MAX_SPREAD = 1.5;
+// Jack, 2026-12-13: 1.7 (was 1.5) — square zones on the Beverly Hills flats
+// came out 1.64 times uneven and were "best looking zones so far".
+export const DEFAULT_MAX_SPREAD = 1.7;
 const NO_MAIN_ROADS = { name: 'off', low: 0.8, high: 1.2, straighten: [0.9, 1.1] };
 // Slivers (zone notes 2026-12-12: "unnecessary sliver"): a part of a zone no
 // more than two cells wide that sticks out of its bulk is handed to the
@@ -208,7 +210,7 @@ function allocate(total, weights) {
  */
 // Zones for one boundary. `mainRoads` is the workload spread (heaviest zone ÷
 // lightest) allowed in exchange for keeping borders on main roads: a number,
-// 'balanced' (1.5), 'strict' (2) or 'off' (main roads ignored).
+// 'balanced' (1.7), 'strict' (2) or 'off' (main roads ignored).
 export function cellZones(boundary, zoneCount, options = {}) {
   // `shape`: 'square' tries straight cuts along the street grid first (square
   // zones, but a diagonal main road can end up inside zones); 'roads' groups

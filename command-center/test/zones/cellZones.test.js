@@ -231,8 +231,8 @@ describe('cellZones', () => {
       expect(tight.stats.profilesTried).toBe(8);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
-      // The default limit is 1.5.
-      expect(cellZones(square, 12, { streetLines: withRoad }).stats.maxSpreadAllowed).toBe(1.5);
+      // The default limit is 1.7.
+      expect(cellZones(square, 12, { streetLines: withRoad }).stats.maxSpreadAllowed).toBe(1.7);
     });
 
     it("shape 'roads' skips the straight-cut method and still covers the area", () => {
