@@ -301,6 +301,14 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       onPinDropRef.current?.({ lat: e.lngLat.lat, lng: e.lngLat.lng });
     });
 
+    // Mapbox only listens to window resizes. The container also changes size
+    // without one — switching desktop ↔ compact layout (side panel appears or
+    // goes), or dragging the panel's width — and the canvas would stay at its
+    // old size, leaving blank map.
+    const resizeObserver = new ResizeObserver(() => map.resize());
+    resizeObserver.observe(containerRef.current);
+    map.on('remove', () => resizeObserver.disconnect());
+
     mapRef.current = map;
     drawRef.current = draw;
     return () => {
