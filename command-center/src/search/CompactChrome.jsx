@@ -18,7 +18,7 @@ const menuButton = {
 const inputStyle = { padding: '8px 10px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 6, fontSize: 15 };
 const barButton = { minHeight: 40, padding: '8px 14px', borderRadius: 8, border: 'none', fontSize: 14, fontWeight: 600, cursor: 'pointer' };
 
-function MenuItem({ action, onClose, commandBaseEditor, zoneCount, onZoneCountChange }) {
+function MenuItem({ action, onClose, commandBaseEditor, zoneCount, onZoneCountChange, zoneMethod, onZoneMethodChange }) {
   if (action.kind === 'info') {
     return <div title={action.title} style={{ ...menuButton, cursor: 'default', fontFamily: 'monospace', fontSize: 13, color: '#cbd5e1' }}>{action.label}</div>;
   }
@@ -37,10 +37,17 @@ function MenuItem({ action, onClose, commandBaseEditor, zoneCount, onZoneCountCh
   }
   if (action.kind === 'generate') {
     return (
-      <div style={{ ...menuButton, cursor: 'default', display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div style={{ ...menuButton, cursor: 'default', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
         <span style={{ fontSize: 13, color: '#cbd5e1' }}>{action.prompt}</span>
         <input type="number" min={1} value={zoneCount} aria-label="Number of zones"
           onChange={e => onZoneCountChange(Math.max(1, Number(e.target.value)))} style={{ ...inputStyle, width: 64 }} />
+        {zoneMethod && (
+          <select value={zoneMethod === 'grid' ? 'grid' : 'cells'} onChange={e => onZoneMethodChange(e.target.value)}
+            aria-label="Zone type" style={inputStyle}>
+            <option value="cells">Zones follow streets</option>
+            <option value="grid">Plain grid (old)</option>
+          </select>
+        )}
         <button onClick={() => { action.onClick?.(); onClose(); }} disabled={action.busy}
           style={{ ...barButton, flex: 1, background: '#3b82f6', color: '#fff' }}>{action.label}</button>
       </div>
@@ -58,6 +65,7 @@ function MenuItem({ action, onClose, commandBaseEditor, zoneCount, onZoneCountCh
 export function CompactTopBar({
   searchName, searchStatus, readOnly, onBack,
   actions, menuOpen, onMenuOpenChange, commandBaseEditor, zoneCount, onZoneCountChange,
+  zoneMethod, onZoneMethodChange,
 }) {
   useEffect(() => {
     if (!menuOpen) return undefined;
@@ -86,7 +94,8 @@ export function CompactTopBar({
           }}>
             {actions.map(a => (
               <MenuItem key={a.id} action={a} onClose={close}
-                commandBaseEditor={commandBaseEditor} zoneCount={zoneCount} onZoneCountChange={onZoneCountChange} />
+                commandBaseEditor={commandBaseEditor} zoneCount={zoneCount} onZoneCountChange={onZoneCountChange}
+                zoneMethod={zoneMethod} onZoneMethodChange={onZoneMethodChange} />
             ))}
           </div>
         </>

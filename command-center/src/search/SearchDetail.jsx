@@ -27,9 +27,10 @@ import { unlockedBoundaryIdsFor, zoneBelongsTo } from './boundaryLocks';
 import { useIsCompact } from '../ui/useIsCompact';
 
 const DAY_ID = 'day-1';
-// TEST VERSION switch. Only a build made with VITE_ZONE_TEST=1 (the preview
-// site) can reach the cell-based zone prototype; the live build always uses
-// the plain grid. Do not set this for the live site until Jack signs off.
+// TEST VERSION switch: a build made with VITE_ZONE_TEST=1 (the preview site)
+// adds the orange test bar — generator options, Clear zones, Zone notes.
+// The street-following zone generator itself is live (Jack, 2026-12-13): the
+// live build uses it by default, with the plain grid as a fallback choice.
 const ZONE_TEST = import.meta.env.VITE_ZONE_TEST === '1';
 
 export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
@@ -38,10 +39,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [drawMode, setDrawMode] = useState('idle');
   const [boundaries, setBoundaries] = useState([]);
   const [zoneCount, setZoneCount] = useState(25);
-  const [zoneMethod, setZoneMethod] = useState(ZONE_TEST ? 'cells' : 'grid');
+  const [zoneMethod, setZoneMethod] = useState('cells');
   const [generateNotice, setGenerateNotice] = useState('');
-  // TEST VERSION: how hard the cell generator holds zone borders to main roads.
-  const [mainRoads, setMainRoads] = useState('balanced');
+  // How uneven zone workloads may get to keep borders on main roads: 'strict'
+  // is 2× (Jack, 2026-12-13, after the test-site runs). The test bar can change it.
+  const [mainRoads, setMainRoads] = useState('strict');
   const [zoneShape, setZoneShape] = useState('square');
   const [generatingZones, setGeneratingZones] = useState(false);
   const [generatingStatus, setGeneratingStatus] = useState('');
@@ -392,8 +394,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
       const notices = [];
       const alloc = allocateZoneCounts(remaining, targets.map(t => turf.area(t.feature)));
       const all = []; // { poly, boundaryId } across every target boundary
-      if (ZONE_TEST && zoneMethod !== 'grid') {
-        // Prototype: street-effort-balanced zones that respect freeways/rivers.
+      if (zoneMethod !== 'grid') {
+        // Street-effort-balanced zones that respect freeways/rivers and follow streets.
         const info = [];
         for (let i = 0; i < targets.length; i++) {
           const t = targets[i];
@@ -423,6 +425,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           }
           const efforts = made.map(z => z.properties.effort).filter(e => e > 0);
           const spread = efforts.length ? Math.max(...efforts) / Math.min(...efforts) : 0;
+          if (!ZONE_TEST) {
+            // Live: say only what command needs to act on.
+            if (inputs.failed) info.push(`No street data (${inputs.failed}): zones are even by area only and their edges do not follow streets. To retry, delete the boundary's zones and Generate again, or switch to "Plain grid (old)"`);
+            continue;
+          }
           info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
             + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
             + `${stats.compartments} compartments, `
@@ -436,7 +443,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             + (inputs.failed ? ` — NO STREET DATA (${inputs.failed}). Zones are even by area only and edges do not follow streets. To retry: delete the zones and Generate again` : ''));
           console.info('[zone test] cellZones', { boundaryId: t.id, stats, spread });
         }
-        notices.push(`TEST generator: ${info.join(' | ')}.`);
+        if (info.length) notices.push(ZONE_TEST ? `TEST generator: ${info.join(' | ')}.` : `${info.join(' | ')}.`);
       } else {
         targets.forEach((t, i) => {
           const polys = gridZones(t.feature, alloc[i]);
@@ -625,8 +632,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
               value={mainRoads} onChange={e => setMainRoads(e.target.value)}
               title="Test version only: how uneven zone workloads may get in exchange for keeping zone borders on main roads. The generator holds main roads as hard as it can within this limit."
               style={{ padding: '3px 6px', background: '#fff7ed', border: '1px solid #b45309', color: '#1e293b', borderRadius: 4, fontSize: 13, maxWidth: '100%' }}>
+              <option value="strict">Uneven up to 2× (live)</option>
               <option value="balanced">Uneven up to 1.7×</option>
-              <option value="strict">Uneven up to 2×</option>
               <option value="off">Main roads: ignore</option>
             </select>
           )}
@@ -667,6 +674,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           }}
           zoneCount={zoneCount}
           onZoneCountChange={setZoneCount}
+          zoneMethod={ZONE_TEST ? undefined : zoneMethod}
+          onZoneMethodChange={setZoneMethod}
         />
       ) : <DesktopToolbar
         actions={actions}
@@ -686,6 +695,8 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
         }}
         zoneCount={zoneCount}
         onZoneCountChange={setZoneCount}
+        zoneMethod={ZONE_TEST ? undefined : zoneMethod}
+        onZoneMethodChange={setZoneMethod}
         generateError={generateError}
         generateNotice={generateNotice}
       />}

@@ -21,6 +21,7 @@ export function DesktopToolbar({
   zoneEditError,
   commandBaseEditor, // { editing, value, onChange, onSave, onCancel, saving, error }
   zoneCount, onZoneCountChange, generateError, generateNotice,
+  zoneMethod, onZoneMethodChange, // live only: undefined zoneMethod hides the choice (the test bar has its own)
 }) {
   const items = [];
   for (const a of actions) {
@@ -64,6 +65,19 @@ export function DesktopToolbar({
         <input key="gen-count" type="number" min={1} value={zoneCount}
           onChange={e => onZoneCountChange(Math.max(1, Number(e.target.value)))}
           style={{ ...inputStyle, width: 64 }} />,
+      );
+      if (zoneMethod) {
+        items.push(
+          <select key="gen-method" value={zoneMethod === 'grid' ? 'grid' : 'cells'} onChange={e => onZoneMethodChange(e.target.value)}
+            aria-label="Zone type"
+            title="Zones follow streets: borders run along streets and main roads, workloads balanced by street length. Plain grid (old): even squares that ignore streets — use if the new zones look wrong."
+            style={inputStyle}>
+            <option value="cells">Zones follow streets</option>
+            <option value="grid">Plain grid (old)</option>
+          </select>,
+        );
+      }
+      items.push(
         <button key={a.id} onClick={a.onClick} disabled={a.busy} style={toneStyle(a)}>{a.label}</button>,
       );
       if (generateError) items.push(<span key="gen-error" style={{ color: '#fca5a5', fontSize: 13 }}>{generateError}</span>);
