@@ -390,7 +390,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           info.push(`${made.length} zones, workload spread ${spread.toFixed(2)}×, `
             + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
             + `${stats.compartments} compartments, `
-            + `main roads ${mainRoads}: ${stats.zonesCutByMajor} zones have a main road inside (~${stats.majorInsideM} m), `
+            + `main roads ${mainRoads}${stats.mainRoadProfile ? ` (held ${stats.mainRoadProfile}, limit ${stats.maxSpreadAllowed}×)` : ''}: ${stats.zonesCutByMajor} zones have a main road inside (~${stats.majorInsideM} m), `
             + `${stats.leftoversHandedOver} main-road leftovers and ${stats.sliversHandedOver} slivers handed to neighbours, `
             + `${stats.turnsPerZone} corners per zone, thinnest zone shape ${stats.shapeWorst} (floor 0.36, ${stats.zonesBelowShapeFloor} below), `
             + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
@@ -587,10 +587,10 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             {ZONE_TEST && zoneMethod === 'cells' && (
               <select
                 value={mainRoads} onChange={e => setMainRoads(e.target.value)}
-                title="Test version only: how hard zone borders hold to main roads. Strict = fewer main roads inside zones, less even workload."
+                title="Test version only: how uneven zone workloads may get in exchange for keeping zone borders on main roads. The generator holds main roads as hard as it can within this limit."
                 style={{ padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }}>
-                <option value="balanced">Main roads: balanced</option>
-                <option value="strict">Main roads: strict</option>
+                <option value="balanced">Main roads: uneven up to 1.5×</option>
+                <option value="strict">Main roads: uneven up to 2×</option>
                 <option value="off">Main roads: ignore</option>
               </select>
             )}

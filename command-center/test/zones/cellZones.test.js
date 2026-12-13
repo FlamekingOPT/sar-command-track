@@ -220,6 +220,21 @@ describe('cellZones', () => {
       expect(Math.max(...efforts) / Math.min(...efforts)).toBeLessThan(1.6);
     });
 
+    it('holds main roads as hard as the allowed workload spread permits', () => {
+      const tight = cellZones(square, 12, { streetLines: withRoad, mainRoads: 1.01 });
+      const loose = cellZones(square, 12, { streetLines: withRoad, mainRoads: 3 });
+      // A generous limit is met by the strongest setting, first try.
+      expect(loose.stats.mainRoadProfile).toBe('hard');
+      expect(loose.stats.profilesTried).toBe(1);
+      expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
+      // An impossible limit tries every setting and returns the most even result.
+      expect(tight.stats.profilesTried).toBe(4);
+      expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
+      expect(tight.zones).toHaveLength(12);
+      // The default limit is 1.5.
+      expect(cellZones(square, 12, { streetLines: withRoad }).stats.maxSpreadAllowed).toBe(1.5);
+    });
+
     it('strict holds the main road at least as well as balanced', () => {
       const balanced = cellZones(square, 12, { streetLines: withRoad });
       const strict = cellZones(square, 12, { streetLines: withRoad, mainRoads: 'strict' });

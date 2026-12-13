@@ -67,26 +67,31 @@ const BALANCE_MIN_GAP = 0.06;     // neighbours closer than this share of a fair
 const MAJOR_CROSS_ZONE_RADII = 0.8;
 const GEO_ITERATIONS = 30;
 const MAJOR_TOLL_STEPS = [1, 0.6, 0.35, 0.2];
-// "Even enough": no zone more than this share above or below its fair load.
-// 'strict' holds main roads harder at the cost of evenness; 'off' ignores them.
-export const MAIN_ROAD_TOLERANCE = { strict: 0.2, balanced: 0.12 };
-// …and 'strict' charges a much higher toll for crossing one.
-const MAIN_ROAD_TOLL = { strict: 2.5, balanced: MAJOR_CROSS_ZONE_RADII };
-// Leftovers (zone notes 2026-12-12: "zone 42 should have stopped at Pico, no
-// reason for this small area above Pico"): the part of a zone cut off from its
-// bulk by a main road is handed to the neighbour on its own side of the road
-// when it holds no more than this share of a fair load.
-export const MAIN_ROAD_LEFTOVER = { strict: 0.4, balanced: 0.3 };
+// How hard to hold zone borders to main roads, strongest first. Jack,
+// 2026-12-12: zones may be up to 1.5 times uneven to keep borders on main
+// roads. So the generator tries the strongest setting first and steps down
+// until the finished zones are within the allowed spread (cellZones below).
+//   toll      — main-road crossing toll, in mean zone radii
+//   tolerance — how uneven the cell grouping may be before the toll is eased
+//   leftover  — the part of a zone cut off from its bulk by a main road is
+//               handed to the neighbour on its own side of the road when it
+//               holds no more than this share of a fair load (zone notes
+//               2026-12-12: "zone 42 should have stopped at Pico, no reason
+//               for this small area above Pico")
+//   low, high — a hand-over may not leave the giving zone below, or the
+//               taking zone above, this band around a fair load
+export const MAIN_ROAD_PROFILES = [
+  { name: 'hard', toll: 2.5, tolerance: 0.25, leftover: 0.5, low: 0.7, high: 1.3 },
+  { name: 'firm', toll: 2.5, tolerance: 0.2, leftover: 0.4, low: 0.75, high: 1.25 },
+  { name: 'medium', toll: 2.5, tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2 },
+  { name: 'gentle', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.8, high: 1.2 },
+];
+export const DEFAULT_MAX_SPREAD = 1.5;
+const NO_MAIN_ROADS = { name: 'off', low: 0.8, high: 1.2 };
 // Slivers (zone notes 2026-12-12: "unnecessary sliver"): a part of a zone no
 // more than two cells wide that sticks out of its bulk is handed to the
 // neighbour it touches most, when it holds no more than this share of a fair load.
 const SLIVER_SHARE = 0.3;
-// Neither hand-over may leave the giving zone below, or the taking zone
-// above, this band around a fair load (later evened out on other borders).
-// Lab runs (Mid-Wilshire, 2026-12-12): a wider band put more main road on
-// zone borders but left some zones with 2.4 times the work of others.
-const HANDOVER_LOW = 0.8;
-const HANDOVER_HIGH = 1.2;
 // Fine-tuning a border: a link on a main road costs this (an ordinary
 // street: STREET_BORDER_COST), so borders slide onto main roads first.
 const MAJOR_BORDER_COST = 0.03;
@@ -189,12 +194,33 @@ function allocate(total, weights) {
  * @param snapToStreets move zone corners onto nearby streets (default on)
  * @returns {{ zones: Feature[], stats: object }}
  */
-export function cellZones(boundary, zoneCount, {
+// Zones for one boundary. `mainRoads` is the workload spread (heaviest zone ÷
+// lightest) allowed in exchange for keeping borders on main roads: a number,
+// 'balanced' (1.5), 'strict' (2) or 'off' (main roads ignored).
+export function cellZones(boundary, zoneCount, options = {}) {
+  const { mainRoads = 'balanced', snapToStreets = true } = options;
+  if (mainRoads === 'off') return buildZones(boundary, zoneCount, options, NO_MAIN_ROADS);
+  const maxSpread = typeof mainRoads === 'number' ? mainRoads : mainRoads === 'strict' ? 2 : DEFAULT_MAX_SPREAD;
+  // Without street snapping there is nothing to trade off: one gentle run.
+  const profiles = snapToStreets ? MAIN_ROAD_PROFILES : MAIN_ROAD_PROFILES.slice(-1);
+  let best = null;
+  for (let t = 0; t < profiles.length; t++) {
+    const run = buildZones(boundary, zoneCount, options, profiles[t]);
+    run.stats.mainRoadProfile = profiles[t].name;
+    run.stats.profilesTried = t + 1;
+    run.stats.maxSpreadAllowed = maxSpread;
+    if (run.stats.effortSpread <= maxSpread) return run;
+    if (!best || run.stats.effortSpread < best.stats.effortSpread) best = run;
+  }
+  best.stats.profilesTried = profiles.length;
+  return best;
+}
+
+function buildZones(boundary, zoneCount, {
   streetLines = [], barrierLines = [], cellsPerZone = CELLS_PER_ZONE, snapToStreets = true,
-  mainRoads = 'balanced',
-} = {}) {
+}, profile) {
   const count = Math.max(1, Math.floor(zoneCount));
-  const unevenTolerance = MAIN_ROAD_TOLERANCE[mainRoads];
+  const unevenTolerance = profile.tolerance;
   const isMajor = line => unevenTolerance !== undefined && !!(line.properties && line.properties.major);
   const { toXY, toLngLat } = makeProjection(boundary);
   const polys = polygonsOf(boundary).map(rings => rings.map(ring => ring.map(toXY)));
@@ -467,7 +493,7 @@ export function cellZones(boundary, zoneCount, {
     const k = Math.min(alloc[ci], list.length);
     const targets = new Array(k).fill(compEffort[ci] / k);
     zoneTarget.push(...targets);
-    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: MAIN_ROAD_TOLL[mainRoads] });
+    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: profile.toll });
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
@@ -480,8 +506,8 @@ export function cellZones(boundary, zoneCount, {
   const tidy = { leftovers: 0, slivers: 0 };
   if (snapToStreets && snapSegs.length) {
     for (let pass = 0; pass < 3; pass++) {
-      const a = MAIN_ROAD_LEFTOVER[mainRoads] ? handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, MAIN_ROAD_LEFTOVER[mainRoads]) : 0;
-      const b = handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, SLIVER_SHARE);
+      const a = profile.leftover ? handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, profile.leftover, profile) : 0;
+      const b = handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, SLIVER_SHARE, profile);
       tidy.leftovers += a; tidy.slivers += b;
       if (!a && !b) break;
       repairContiguity(cells, nb, blocked);
@@ -1830,8 +1856,8 @@ function zonePieces(cells, nb, joined, skip = null) {
 // with, counting only links `ok` allows, and only if both zones stay within
 // the hand-over band. `load` (effort per zone) is kept up to date. Returns
 // true when it moved.
-function handOver(piece, cells, nb, ok, load, zoneTarget) {
-  if ((load[piece.zone] - piece.effort) / zoneTarget[piece.zone] < HANDOVER_LOW) return false;
+function handOver(piece, cells, nb, ok, load, zoneTarget, band) {
+  if ((load[piece.zone] - piece.effort) / zoneTarget[piece.zone] < band.low) return false;
   const contact = new Map();
   for (const i of piece.members) {
     for (let d = 0; d < 6; d++) {
@@ -1841,7 +1867,7 @@ function handOver(piece, cells, nb, ok, load, zoneTarget) {
     }
   }
   const fits = [...contact.entries()]
-    .filter(([z]) => (load[z] + piece.effort) / zoneTarget[z] <= HANDOVER_HIGH)
+    .filter(([z]) => (load[z] + piece.effort) / zoneTarget[z] <= band.high)
     .sort((a, b) => b[1] - a[1] || a[0] - b[0]);
   if (!fits.length) return false;
   const into = fits[0][0];
@@ -1912,7 +1938,7 @@ function evenOutCells(cells, nb, blocked, majorLink, zoneTarget) {
 
 // Main-road leftovers: within each zone, the cells a main road cuts off from
 // the zone's bulk. A small leftover joins the zone on its own side of the road.
-function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share) {
+function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share, band) {
   const open = (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d];
   const pieces = zonePieces(cells, nb, open);
   const bulk = new Map();
@@ -1922,7 +1948,7 @@ function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share) {
   // Smallest first; a lone cell (a median strip) is not worth a hand-over.
   for (const p of pieces.sort((a, b) => a.effort - b.effort)) {
     if (bulk.get(p.zone) === p || p.members.length < 2 || p.effort > share * zoneTarget[p.zone]) continue;
-    if (handOver(p, cells, nb, open, load, zoneTarget)) moved++;
+    if (handOver(p, cells, nb, open, load, zoneTarget, band)) moved++;
   }
   return moved;
 }
@@ -1932,7 +1958,7 @@ function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share) {
 // else the zone holds is at most two cells wide; small such parts are handed
 // to the neighbour they touch most (not across a barrier, and across a main
 // road only if there is no other neighbour).
-function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share) {
+function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share, band) {
   const n = cells.length;
   const inner = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
@@ -1965,8 +1991,8 @@ function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share) {
   // One or two stray cells are just a ragged corner; the street snap deals with those.
   for (const p of parts.sort((a, b) => a.effort - b.effort)) {
     if (p.members.length < 3 || p.effort > share * zoneTarget[p.zone]) continue;
-    if (handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d], load, zoneTarget)
-      || handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d], load, zoneTarget)) moved++;
+    if (handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d], load, zoneTarget, band)
+      || handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d], load, zoneTarget, band)) moved++;
   }
   return moved;
 }
