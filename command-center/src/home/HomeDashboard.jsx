@@ -9,8 +9,8 @@ export function HomeDashboard({ onOpen, onNewSearch, onFeedback, onLogout }) {
   useEffect(() => watchSearches(setSearches), []);
 
   return (
-    <div style={{ maxWidth: 720, margin: '0 auto', padding: 24 }}>
-      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 20, gap: 8 }}>
+    <div style={{ maxWidth: 720, margin: '0 auto', padding: 'clamp(12px, 4vw, 24px)' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', marginBottom: 20, gap: 8 }}>
         <h1 style={{ margin: 0, fontSize: 22 }}>SAR Command</h1>
         <span style={{ flex: 1 }} />
         <button onClick={onNewSearch} style={{ background: '#3b82f6', padding: '8px 16px', fontWeight: 700 }}>
