@@ -581,9 +581,17 @@ function buildZones(boundary, zoneCount, {
     if (refineMoves) repairContiguity(cells, nb, blocked);
   }
   const tidy = { leftovers: 0, slivers: 0 };
+  // Blocks give zones unequal targets already; tabs are judged against the fair load itself.
+  const fairTarget = zoneTarget.map(() => fairShare);
   if (snapToStreets && snapSegs.length) {
     for (let pass = 0; pass < 3; pass++) {
-      const a = profile.leftover ? handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, profile.leftover, profile) : 0;
+      // Blocks method: main roads inside a joined block no longer count as
+      // walls (majorLink), but a small piece of a zone across one still reads
+      // as a tab stuck on the zone (zone review 2026-12-13: "bad shapes").
+      // Judge leftovers there by every main road, with more room for unevenness.
+      const a = !profile.leftover ? 0
+        : blockStats.blocks ? handOverLeftovers(cells, nb, blocked, majorLinkAll, fairTarget, BLOCK_LEFTOVER_SHARE, BLOCK_LEFTOVER_BAND)
+        : handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, profile.leftover, profile);
       // (Lab, 2026-12-13: also handing over block-wide lobes, width 2, put
       // more main road inside zones and did not make zones squarer.)
       const b = handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, SLIVER_SHARE, profile);
@@ -744,7 +752,7 @@ function buildZones(boundary, zoneCount, {
     // Several pairs of zones trade at once until a round goes wrong; after
     // that one pair at a time, so a bad trade is not blamed on good ones.
     let single = false;
-    while (balanceRounds < BALANCE_ROUNDS && stall < BALANCE_STALL && profile.trade !== 'never'
+    while (balanceRounds < (profile.trade === 'to-limit' ? 2 * BALANCE_ROUNDS : BALANCE_ROUNDS) && stall < BALANCE_STALL && profile.trade !== 'never'
       && spreadOf(best.effort) > (profile.trade === 'to-limit' ? 0.97 * profile.maxSpread : BALANCE_GOOD_ENOUGH)) {
       const effortOf = new Map(cur.ids.map((id, zi) => [id, cur.effort[zi]]));
       const fair = cur.effort.reduce((t, e) => t + e, 0) / cur.effort.length;
@@ -2496,6 +2504,9 @@ function evenOutCells(cells, nb, blocked, majorLink, zoneTarget) {
   }
   return moves;
 }
+
+const BLOCK_LEFTOVER_SHARE = 0.4;
+const BLOCK_LEFTOVER_BAND = { low: 0.8, high: 1.12 };
 
 // Main-road leftovers: within each zone, the cells a main road cuts off from
 // the zone's bulk. A small leftover joins the zone on its own side of the road.
