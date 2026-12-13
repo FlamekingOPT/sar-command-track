@@ -391,7 +391,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             + `${inputs.streetLines.length} streets, ${inputs.barrierLines.length} barrier lines, `
             + `${stats.compartments} compartments, `
             + `main roads ${mainRoads}${stats.mainRoadProfile ? ` (held ${stats.mainRoadProfile}, limit ${stats.maxSpreadAllowed}×)` : ''}: ${stats.zonesCutByMajor} zones have a main road inside (~${stats.majorInsideM} m), `
-            + `${stats.leftoversHandedOver} main-road leftovers and ${stats.sliversHandedOver} slivers handed to neighbours, `
+            + `${stats.leftoversHandedOver} main-road leftovers and ${stats.sliversHandedOver} slivers handed to neighbours, ${stats.thinStripsHandedOver} thin strips straightened, `
             + `${stats.turnsPerZone} corners per zone, thinnest zone shape ${stats.shapeWorst} (floor 0.36, ${stats.zonesBelowShapeFloor} below), `
             + (stats.corners ? `${Math.round((100 * (stats.snappedCorners - stats.snapsUndone)) / stats.corners)}% of corners on a street, ` : '')
             + `${Math.round(performance.now() - started)} ms`

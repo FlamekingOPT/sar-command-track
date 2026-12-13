@@ -275,7 +275,7 @@ describe('cellZones', () => {
 
   it('reports the scorecard numbers', () => {
     const { stats } = cellZones(square, 12, { streetLines: streets });
-    for (const key of ['leftoversHandedOver', 'sliversHandedOver', 'runOuts', 'majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
+    for (const key of ['thinStripsHandedOver', 'leftoversHandedOver', 'sliversHandedOver', 'runOuts', 'majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
       expect(typeof stats[key]).toBe('number');
     }
     expect(stats.shapeWorst).toBeGreaterThan(0.2);

@@ -1,4 +1,5 @@
 import * as turf from '@turf/turf';
+import { handOverThinStrips, wallPoints } from './thinStrips.js';
 
 // PROTOTYPE — the live build never runs this file. Production zone generation
 // is grid.js; SearchDetail.jsx reaches this only in a VITE_ZONE_TEST=1 build
@@ -199,7 +200,21 @@ function allocate(total, weights) {
 // 'balanced' (1.5), 'strict' (2) or 'off' (main roads ignored).
 export function cellZones(boundary, zoneCount, options = {}) {
   const { mainRoads = 'balanced', snapToStreets = true } = options;
-  if (mainRoads === 'off') return buildZones(boundary, zoneCount, options, NO_MAIN_ROADS);
+  // Last step, on the outlines: strips narrower than a block (too thin for
+  // the cell grid to see) go to the zone they run alongside — never across
+  // a barrier or a main road.
+  const finish = run => {
+    const { streetLines = [], barrierLines = [] } = options;
+    if (!snapToStreets || !streetLines.length) return run;
+    const walls = wallPoints([...barrierLines, ...(mainRoads === 'off' ? [] : streetLines.filter(l => l.properties && l.properties.major))]);
+    for (let pass = 0; pass < 2; pass++) {
+      const moved = handOverThinStrips(run.zones, { walls });
+      run.stats.thinStripsHandedOver += moved;
+      if (!moved) break;
+    }
+    return run;
+  };
+  if (mainRoads === 'off') return finish(buildZones(boundary, zoneCount, options, NO_MAIN_ROADS));
   const maxSpread = typeof mainRoads === 'number' ? mainRoads : mainRoads === 'strict' ? 2 : DEFAULT_MAX_SPREAD;
   // Without street snapping there is nothing to trade off: one gentle run.
   const profiles = snapToStreets ? MAIN_ROAD_PROFILES : MAIN_ROAD_PROFILES.slice(-1);
@@ -209,11 +224,11 @@ export function cellZones(boundary, zoneCount, options = {}) {
     run.stats.mainRoadProfile = profiles[t].name;
     run.stats.profilesTried = t + 1;
     run.stats.maxSpreadAllowed = maxSpread;
-    if (run.stats.effortSpread <= maxSpread) return run;
+    if (run.stats.effortSpread <= maxSpread) return finish(run);
     if (!best || run.stats.effortSpread < best.stats.effortSpread) best = run;
   }
   best.stats.profilesTried = profiles.length;
-  return best;
+  return finish(best);
 }
 
 function buildZones(boundary, zoneCount, {
@@ -751,6 +766,7 @@ function buildZones(boundary, zoneCount, {
       mergedAcrossBarrier,
       leftoversHandedOver: tidy.leftovers,
       sliversHandedOver: tidy.slivers,
+      thinStripsHandedOver: 0,
       majorInsideM: Math.round([...majorIn.values()].reduce((t, v) => t + v, 0)),
       zonesCutByMajor: [...majorIn.values()].filter(v => v >= 150).length,
       shapeWorst: shapes.length ? Math.round(shapes[0] * 100) / 100 : 0,
