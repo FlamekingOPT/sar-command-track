@@ -531,6 +531,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             compact={compact}
             onDrawCanFinishChange={setDrawCanFinish}
             onBoundarySelect={setSelectedBoundaryId}
+            onDrawExit={() => setDrawMode('idle')}
           />
           {compact && (
             <ModeBar

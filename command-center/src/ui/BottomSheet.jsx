@@ -60,7 +60,8 @@ export function BottomSheet({ state, onStateChange, peek, onHeightChange, childr
         <div style={{ width: 36, height: 4, borderRadius: 2, background: '#cbd5e1', margin: '0 auto 8px' }} />
         {!expanded && peek}
       </div>
-      {expanded && <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex' }}>{children}</div>}
+      {/* Kept mounted when collapsed so a half-typed message survives. */}
+      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: expanded ? 'flex' : 'none' }}>{children}</div>
     </div>
   );
 }

@@ -4,7 +4,7 @@ import MapboxDraw from '@mapbox/mapbox-gl-draw';
 import MapboxGeocoder from '@mapbox/mapbox-gl-geocoder';
 import * as turf from '@turf/turf';
 import { pinKey } from '../pins/pinLedger';
-import { canFinishPolygon } from './drawHelpers';
+import { canFinishPolygon, fitPadding } from './drawHelpers';
 import 'mapbox-gl/dist/mapbox-gl.css';
 import '@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css';
 import '@mapbox/mapbox-gl-geocoder/dist/mapbox-gl-geocoder.css';
@@ -16,7 +16,7 @@ const STATUS_COLORS = {
   in_progress: '#f59e0b', searched: '#22c55e', needs_re_search: '#ef4444',
 };
 
-export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null, compact = false, onDrawCanFinishChange, onBoundarySelect }, ref) {
+export const CommandMap = forwardRef(function CommandMap({ commandBase = null, drawMode, onFeatureDrawn, boundaries = [], editable = false, unlockedBoundaryIds = null, onBoundaryEdited, onBoundaryDeleted, zones = [], tracks = [], liveMarkers = [], volunteers = {}, selectedZoneId = null, onZoneClick, zoneEditId = null, onZoneReshaped, onZoneDeleted, pins = [], pinDropMode = false, onPinDrop, onPinSelect, selectedPinKey = null, compact = false, onDrawCanFinishChange, onBoundarySelect, onDrawExit }, ref) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const drawRef = useRef(null);
@@ -29,6 +29,8 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
   const onBoundarySelectRef = useRef(onBoundarySelect);
   useEffect(() => { onDrawCanFinishChangeRef.current = onDrawCanFinishChange; }, [onDrawCanFinishChange]);
   useEffect(() => { onBoundarySelectRef.current = onBoundarySelect; }, [onBoundarySelect]);
+  const onDrawExitRef = useRef(onDrawExit);
+  useEffect(() => { onDrawExitRef.current = onDrawExit; }, [onDrawExit]);
   useEffect(() => { pinDropModeRef.current = pinDropMode; }, [pinDropMode]);
   useEffect(() => { onPinDropRef.current = onPinDrop; }, [onPinDrop]);
   useEffect(() => { onPinSelectRef.current = onPinSelect; }, [onPinSelect]);
@@ -227,6 +229,16 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     };
     map.on('draw.render', reportCanFinish);
     map.on('draw.modechange', reportCanFinish);
+    // Draw can leave draw_polygon on its own (tapping a placed vertex, Esc,
+    // Enter). With fewer than 3 points it discards the shape without a
+    // draw.create, so drawMode would stay 'boundary' with Draw no longer
+    // drawing — taps do nothing and only Cancel gets out. Tell the parent.
+    // (Our own changeMode calls are silent and don't land here.)
+    map.on('draw.modechange', e => {
+      if (e.mode !== 'draw_polygon' && drawModeRef.current !== 'idle' && !zoneEditIdRef.current) {
+        onDrawExitRef.current?.();
+      }
+    });
     map.on('draw.selectionchange', e => {
       if (zoneEditIdRef.current) return; // the zone under reshape isn't a boundary
       onBoundarySelectRef.current?.(e.features?.[0] ? String(e.features[0].id) : null);
@@ -325,15 +337,18 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       const map = mapRef.current;
       if (!map || !zone?.polygon) return;
       const [minX, minY, maxX, maxY] = turf.bbox(zone.polygon);
-      const pad = Math.min(120, Math.floor(map.getContainer().clientWidth / 6));
+      const { clientWidth: width, clientHeight: height } = map.getContainer();
+      // retainPadding: false — otherwise Mapbox keeps the sheet inset as the
+      // camera's padding afterwards, shifting the centre and later flies.
       map.fitBounds([[minX, minY], [maxX, maxY]], {
-        padding: { top: pad, left: pad, right: pad, bottom: pad + bottomInset }, maxZoom: 18, duration: 800,
+        padding: fitPadding({ width, height, bottomInset }), maxZoom: 18, duration: 800, retainPadding: false,
       });
     },
     flyToPoint({ lat, lng }, { bottomInset = 0 } = {}) {
       const map = mapRef.current;
       if (!map || typeof lat !== 'number' || typeof lng !== 'number') return;
-      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800, padding: { top: 0, left: 0, right: 0, bottom: bottomInset } });
+      map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 17), duration: 800, retainPadding: false,
+        padding: { top: 0, left: 0, right: 0, bottom: Math.min(bottomInset, Math.max(0, map.getContainer().clientHeight - 60)) } });
     },
     // Compact mode bar: Finish keeps every tapped point — on touch, Draw
     // keeps a follow vertex at the last tap, which is what onStop removes.
@@ -349,7 +364,13 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
     // path, so onBoundaryDeleted's confirm rules apply.
     deleteSelectedBoundary() {
       const draw = drawRef.current;
-      if (draw && draw.getMode() === 'simple_select' && draw.getSelectedIds().length) draw.trash();
+      if (!draw) return;
+      const [id] = draw.getSelectedIds();
+      if (!id) return;
+      // A second tap on a selected boundary puts Draw in direct_select
+      // (corner editing), where trash would remove a vertex instead.
+      if (draw.getMode() === 'direct_select') draw.changeMode('simple_select', { featureIds: [id] });
+      if (draw.getMode() === 'simple_select') draw.trash();
     },
   }), []);
 
@@ -409,6 +430,9 @@ export const CommandMap = forwardRef(function CommandMap({ commandBase = null, d
       map.getSource('boundary')?.setData(turf.featureCollection(
         locked.map(b => ({ type: 'Feature', geometry: b.geometry, properties: {} }))
       ));
+      // draw.set() clears Draw's selection without a selectionchange event
+      // (e.g. after a cancelled delete confirm) — keep the parent in step.
+      onBoundarySelectRef.current?.(draw.getSelectedIds()[0] ?? null);
     } else {
       draw.set({ type: 'FeatureCollection', features: [] });
       map.getSource('boundary')?.setData(turf.featureCollection(
