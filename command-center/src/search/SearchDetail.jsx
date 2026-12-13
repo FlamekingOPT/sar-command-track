@@ -16,6 +16,8 @@ import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
 import { buildSearchActions } from './searchActions';
 import { DesktopToolbar } from './DesktopToolbar';
+import { CompactTopBar, CompactBanner, ModeBar } from './CompactChrome';
+import { BottomSheet } from '../ui/BottomSheet';
 import { unlockedBoundaryIdsFor, zoneBelongsTo } from './boundaryLocks';
 import { useIsCompact } from '../ui/useIsCompact';
 
@@ -54,6 +56,11 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
   const [boundariesUnlocked, setBoundariesUnlocked] = useState(false);
   const mapRef = useRef(null);
   const compact = useIsCompact();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [sheetState, setSheetState] = useState('peek');
+  const [sheetHeight, setSheetHeight] = useState(0);
+  const [selectedBoundaryId, setSelectedBoundaryId] = useState(null);
+  const [drawCanFinish, setDrawCanFinish] = useState(false);
 
   useEffect(() => {
     if (!showFeedback) return;
@@ -87,7 +94,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   function handleZoneClick(zone) {
     setSelectedZoneId(zone.id);
-    mapRef.current?.flyToZone(zone);
+    mapRef.current?.flyToZone(zone, { bottomInset: compact ? sheetHeight : 0 });
   }
 
   // The map hands back an id (layer features carry properties, not documents).
@@ -174,12 +181,13 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
 
   function handlePinSelectFromLedger(entry) {
     setSelectedPinKey(entry.key);
-    mapRef.current?.flyToPoint(entry);
+    mapRef.current?.flyToPoint(entry, { bottomInset: compact ? sheetHeight : 0 });
   }
 
   function handlePinSelectFromMap(key) {
     setSelectedPinKey(key);
     setPanelTab('pins');
+    setSheetState('half'); // compact: bring the row up; no effect on desktop
   }
 
   async function handlePinDelete(entry) {
@@ -369,7 +377,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     showLockToggle: boundaries.some(b => zones.some(z => zoneBelongsTo(z, b.id))),
     pinDropMode, commandBase, generatingZones, generatingStatus, copiedLink, searchCode,
     feedbackOpen: showFeedback,
-    compact: false,
+    compact,
   }, {
     onToggleDrawBoundary: () => setDrawMode(m => (m === 'boundary' ? 'idle' : 'boundary')),
     onToggleZoneEdit: handleToggleZoneEdit,
@@ -384,9 +392,91 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     onSignOut: onLogout,
   });
 
+  // Compact-only: which floating mode bar (if any) is showing.
+  const mode = !compact || readOnly ? null
+    : drawMode === 'boundary' ? 'draw'
+    : zoneEditId ? 'reshape'
+    : pinDropMode && !pendingPinLocation ? 'pin'
+    : boundariesUnlocked ? 'editBoundaries'
+    : null;
+
+  // Starting any mode collapses the sheet so the map is free to tap.
+  useEffect(() => { if (mode) setSheetState('peek'); }, [mode]);
+  // Leaving boundary edit drops the stale selection (Delete would target it).
+  useEffect(() => { if (!boundariesUnlocked) setSelectedBoundaryId(null); }, [boundariesUnlocked]);
+
+  const bannerItems = [
+    generateError && { key: 'gen-error', tone: 'error', text: generateError, onDismiss: () => setGenerateError('') },
+    generateNotice && { key: 'gen-notice', tone: 'notice', text: generateNotice, onDismiss: () => setGenerateNotice('') },
+    commandBaseError && { key: 'cb-error', tone: 'error', text: commandBaseError, onDismiss: () => setCommandBaseError('') },
+    zoneEditError && { key: 'zone-error', tone: 'error', text: zoneEditError, onDismiss: () => setZoneEditError('') },
+  ].filter(Boolean);
+
+  const assignedCount = new Set(zones.filter(z => z.assignedTo).map(z => z.assignedTo)).size;
+  const pinCount = pinLedger.finds.length + pinLedger.commandPins.length;
+  const peekContent = selectedZone ? (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14, color: '#111827' }}>
+      <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <b>Zone {selectedZone.number}</b>
+        {' · '}{selectedZone.assignedTo ? (volunteers[selectedZone.assignedTo]?.name ?? 'Unknown searcher') : 'Open'}
+        {' · '}{(selectedZone.status ?? '').replace(/_/g, ' ')}
+      </span>
+      {!readOnly && (
+        <button onClick={handleToggleZoneEdit} style={{ minHeight: 36, padding: '6px 12px', background: zoneEditId ? '#f59e0b' : '#1e3a5f', color: '#fff', borderRadius: 8, fontSize: 13 }}>
+          {zoneEditId ? 'Done' : 'Reshape'}
+        </button>
+      )}
+      <button onClick={() => setSelectedZoneId(null)} aria-label="Clear zone selection" style={{ minHeight: 36, padding: '6px 10px', background: 'transparent', color: '#6b7280' }}>✕</button>
+    </div>
+  ) : (
+    <div style={{ fontSize: 14, color: '#111827', textAlign: 'center' }}>
+      <b>Zones {zones.length}</b> · <b>Pins {pinCount}</b> <span style={{ color: '#6b7280' }}>· {assignedCount} assigned</span>
+    </div>
+  );
+
+  const zonePanel = (
+    <ZonePanel
+      zones={zones}
+      volunteers={volunteers}
+      messages={messages}
+      onStatusChange={handleStatusChange}
+      onZoneClick={handleZoneClick}
+      onSendMessage={handleSendMessage}
+      selectedZoneId={selectedZoneId}
+      readOnly={readOnly}
+      tab={panelTab}
+      onTabChange={setPanelTab}
+      ledger={pinLedger}
+      selectedPinKey={selectedPinKey}
+      onPinSelect={handlePinSelectFromLedger}
+      onPinDelete={handlePinDelete}
+      compact={compact}
+    />
+  );
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
-      <DesktopToolbar
+    <div style={{ display: 'flex', flexDirection: 'column', height: compact ? '100dvh' : '100vh' }}>
+      {compact ? (
+        <CompactTopBar
+          searchName={searchName}
+          searchStatus={searchStatus}
+          readOnly={readOnly}
+          onBack={onBack}
+          actions={actions}
+          menuOpen={menuOpen}
+          onMenuOpenChange={setMenuOpen}
+          commandBaseEditor={{
+            editing: !readOnly && editingCommandBase,
+            value: commandBaseInput,
+            onChange: setCommandBaseInput,
+            onSave: handleSaveCommandBase,
+            onCancel: () => setEditingCommandBase(false),
+            saving: savingCommandBase,
+          }}
+          zoneCount={zoneCount}
+          onZoneCountChange={setZoneCount}
+        />
+      ) : <DesktopToolbar
         actions={actions}
         searchName={searchName}
         searchCode={searchCode}
@@ -406,7 +496,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
         onZoneCountChange={setZoneCount}
         generateError={generateError}
         generateNotice={generateNotice}
-      />
+      />}
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <div style={{ position: 'relative', flex: 1, height: '100%' }}>
           <CommandMap
@@ -433,9 +523,28 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
             onPinDrop={handlePinDrop}
             onPinSelect={handlePinSelectFromMap}
             selectedPinKey={selectedPinKey}
+            compact={compact}
+            onDrawCanFinishChange={setDrawCanFinish}
+            onBoundarySelect={setSelectedBoundaryId}
           />
+          {compact && (
+            <ModeBar
+              mode={mode}
+              canFinish={drawCanFinish}
+              hasSelectedBoundary={!!selectedBoundaryId}
+              onFinish={() => mapRef.current?.finishDrawing()}
+              onCancel={() => {
+                if (mode === 'draw') { mapRef.current?.cancelDrawing(); setDrawMode('idle'); }
+                else handleTogglePinDrop();
+              }}
+              onDone={() => (mode === 'reshape' ? handleToggleZoneEdit() : setBoundariesUnlocked(false))}
+              onDeleteBoundary={() => mapRef.current?.deleteSelectedBoundary()}
+            />
+          )}
+          {compact && <CompactBanner items={bannerItems} top={mode ? 72 : 8} />}
           {pendingPinLocation && (
             <PinForm
+              compact={compact}
               location={pendingPinLocation}
               onSave={handleSavePin}
               onCancel={() => setPendingPinLocation(null)}
@@ -443,7 +552,7 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
           )}
           {showFeedback && (
             <div style={{
-              position: 'absolute', top: 12, right: 12, zIndex: 10, width: 320,
+              position: 'absolute', top: 12, right: 12, zIndex: 10, ...(compact ? { left: 12 } : { width: 320 }),
               maxHeight: 'calc(100% - 24px)', overflowY: 'auto',
               background: '#fff', borderRadius: 10, boxShadow: '0 4px 16px rgba(0,0,0,0.25)',
             }}>
@@ -467,23 +576,13 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
               </div>
             </div>
           )}
+          {compact && (
+            <BottomSheet state={sheetState} onStateChange={setSheetState} peek={peekContent} onHeightChange={setSheetHeight}>
+              {zonePanel}
+            </BottomSheet>
+          )}
         </div>
-        <ZonePanel
-          zones={zones}
-          volunteers={volunteers}
-          messages={messages}
-          onStatusChange={handleStatusChange}
-          onZoneClick={handleZoneClick}
-          onSendMessage={handleSendMessage}
-          selectedZoneId={selectedZoneId}
-          readOnly={readOnly}
-          tab={panelTab}
-          onTabChange={setPanelTab}
-          ledger={pinLedger}
-          selectedPinKey={selectedPinKey}
-          onPinSelect={handlePinSelectFromLedger}
-          onPinDelete={handlePinDelete}
-        />
+        {!compact && zonePanel}
       </div>
     </div>
   );

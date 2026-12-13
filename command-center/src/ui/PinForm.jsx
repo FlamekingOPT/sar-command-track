@@ -1,11 +1,11 @@
 import { useState } from 'react';
 
-export function PinForm({ location, onSave, onCancel }) {
+export function PinForm({ location, onSave, onCancel, compact = false }) {
   const [note, setNote] = useState('');
   return (
     <div style={{
       position: 'absolute', top: 12, left: 12, zIndex: 10,
-      background: '#fff', borderRadius: 10, padding: 14, width: 260,
+      background: '#fff', borderRadius: 10, padding: 14, ...(compact ? { right: 12 } : { width: 260 }),
       boxShadow: '0 4px 16px rgba(0,0,0,0.25)',
     }}>
       <p style={{ marginBottom: 8, fontWeight: 600, fontSize: 13 }}>
