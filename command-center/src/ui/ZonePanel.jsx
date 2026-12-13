@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState } from 'react';
+import { PinLedger } from './PinLedger';
 
 const ALL_STATUSES = ['unassigned', 'assigned', 'in_progress', 'searched', 'needs_re_search'];
 const STATUS_COLOR = {
@@ -9,7 +10,23 @@ const MIN_WIDTH = 240;
 const MAX_WIDTH = 600;
 const DEFAULT_WIDTH = 320;
 
-export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChange, onZoneClick, onSendMessage, selectedZoneId = null, readOnly = false }) {
+const EMPTY_LEDGER = { finds: [], commandPins: [] };
+
+function TabButton({ active, onClick, children }) {
+  return (
+    <button onClick={onClick}
+      style={{
+        flex: 1, background: 'transparent', border: 'none', borderRadius: 0, cursor: 'pointer',
+        padding: '10px 0', fontSize: 13, fontWeight: active ? 700 : 500,
+        color: active ? '#111827' : '#9ca3af',
+        borderBottom: active ? '2px solid #111827' : '2px solid transparent',
+      }}>
+      {children}
+    </button>
+  );
+}
+
+export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChange, onZoneClick, onSendMessage, selectedZoneId = null, readOnly = false, tab = 'zones', onTabChange, ledger = EMPTY_LEDGER, selectedPinKey = null, onPinSelect, onPinDelete }) {
   const sorted = [...zones].sort((a, b) => a.number - b.number);
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const dragState = useRef(null);
@@ -71,8 +88,13 @@ export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChang
           cursor: 'col-resize', transform: 'translateX(-3px)',
         }}
       />
-      <div style={{ position: 'sticky', top: 0, zIndex: 1, background: '#fafafa', padding: '18px 18px 12px', borderBottom: '1px solid #ececec' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div style={{ position: 'sticky', top: 0, zIndex: 1, background: '#fafafa', borderBottom: '1px solid #ececec' }}>
+        <div style={{ display: 'flex', borderBottom: tab === 'zones' ? '1px solid #ececec' : 'none' }}>
+          <TabButton active={tab === 'zones'} onClick={() => onTabChange?.('zones')}>Zones ({zones.length})</TabButton>
+          <TabButton active={tab === 'pins'} onClick={() => onTabChange?.('pins')}>Pins ({ledger.finds.length + ledger.commandPins.length})</TabButton>
+        </div>
+        {tab === 'zones' && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 18px 12px' }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#111827' }}>Zones</h3>
             <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 2 }}>{assignedCount} assigned · {unassignedCount} open</div>
@@ -85,8 +107,14 @@ export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChang
             </button>
           )}
         </div>
+        )}
       </div>
 
+      {tab === 'pins' && (
+        <PinLedger ledger={ledger} selectedPinKey={selectedPinKey} onSelect={onPinSelect} onDelete={onPinDelete} readOnly={readOnly} />
+      )}
+
+      {tab === 'zones' && (
       <div style={{ padding: 12 }}>
         {zones.length === 0 && (
           <p style={{ color: '#9ca3af', fontSize: 13 }}>No zones yet. Draw a boundary and generate zones.</p>
@@ -143,8 +171,9 @@ export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChang
           );
         })}
       </div>
+      )}
 
-      {composeTo && (
+      {tab === 'zones' && composeTo && (
         <div style={{
           position: 'sticky', bottom: 0, background: '#fff',
           borderTop: '1px solid #ececec', boxShadow: '0 -4px 12px rgba(0,0,0,0.06)',
