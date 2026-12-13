@@ -277,7 +277,9 @@ export function cellZones(boundary, zoneCount, options = {}) {
         byBlocks = any && (!smaller || cost(any) < BLOCKS_ANY_EDGE * cost(smaller)) ? any : smaller;
         continue;
       }
-      best = byBlocks && cost(byBlocks) <= cost(run) ? byBlocks : run;
+      // Against the other settings every block run counts, not only the preferred one.
+      const blocksRun = byBlocks && cost(byBlocks) > cost(run) && any && cost(any) <= cost(run) ? any : byBlocks;
+      best = blocksRun && cost(blocksRun) <= cost(run) ? blocksRun : run;
       best.stats.profilesTried = tried;
       return finish(best);
     }
