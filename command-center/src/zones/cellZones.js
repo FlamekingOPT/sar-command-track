@@ -2140,6 +2140,7 @@ const BLOCK_THIN = 0.42;       // blocks narrower than this × the side of a squ
 const BLOCK_EDGE_SHARE = 0.3;  // …when at least this share of their outline is the edge of the search area
 const BLOCK_TINY = 0.25;       // blocks below this share of a fair load (medians, road triangles) are joined first
 const BLOCK_SMALLER_ROAD_SHARE = 0.3; // a strip between a bigger and a smaller main road is shared out across the smaller one when at least this share of its outline lies on it
+const BLOCK_JOIN_MIN_SHARE = 0.15; // joining blocks: only with a neighbour along at least this share of the block's outline (not through a corner)
 const BLOCK_JOIN_RANK = 0.12;  // joining blocks: cost of crossing a primary road rather than a secondary one (on the scale of |log load|)
 function roadBlocks(list, cells, k, ctx, { spread = DEFAULT_MAX_SPREAD, bandShare = BLOCK_BAND_SHARE, smallerRoads = true } = {}) {
   // ctx.majorLink is changed: main roads beside a shared-out strip stop counting (below).
@@ -2300,8 +2301,13 @@ function roadBlocks(list, cells, k, ctx, { spread = DEFAULT_MAX_SPREAD, bandShar
     let joined = false;
     for (const { id } of order) {
       // …weighed against which road is crossed: a secondary one sooner than a primary.
+      // Not through a corner: a neighbour the block barely touches makes a
+      // zone with an arm (zone note 10, 2026-12-13: "89 should not cross the line").
       const ranks = contactRanks(id);
-      const options = [...contactsOf(id).entries()].map(([other, links]) => {
+      const contacts = [...contactsOf(id).entries()];
+      const around = contacts.reduce((t, [, links]) => t + links, 0);
+      const sideOn = contacts.filter(([, links]) => links >= BLOCK_JOIN_MIN_SHARE * around);
+      const options = (sideOn.length ? sideOn : contacts).map(([other, links]) => {
         const load = (blocks[id].effort + blocks[other].effort) / fair;
         const m = Math.max(1, Math.round(load));
         const off = Math.abs(Math.log(load / m));
