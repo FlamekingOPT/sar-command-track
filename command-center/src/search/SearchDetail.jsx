@@ -14,6 +14,8 @@ import { createPin, deletePin, watchPins } from '../firebase/pins';
 import { createMessage, watchMessages } from '../firebase/messages';
 import { geocodeAddress } from '../map/geocode';
 import { FeedbackForm } from '../feedback/FeedbackForm';
+import { buildSearchActions } from './searchActions';
+import { DesktopToolbar } from './DesktopToolbar';
 
 const DAY_ID = 'day-1';
 
@@ -364,162 +366,56 @@ export function SearchDetail({ searchId, volunteers, onBack, onLogout }) {
     setTimeout(() => setCopiedLink(false), 2000);
   }
 
+  const selectedZone = zones.find(z => z.id === selectedZoneId);
+  const actions = buildSearchActions({
+    readOnly, searchStatus, drawMode,
+    hasBoundaries: boundaries.length > 0,
+    hasZones: zones.length > 0,
+    boundaryNeedsZones: boundaries.some(b => !zones.some(z => zoneBelongsTo(z, b.id))),
+    selectedZoneNumber: selectedZoneId ? (selectedZone?.number ?? '') : null,
+    zoneEditing: !!zoneEditId,
+    boundariesUnlocked,
+    showLockToggle: boundaries.some(b => zones.some(z => zoneBelongsTo(z, b.id))),
+    pinDropMode, commandBase, generatingZones, generatingStatus, copiedLink, searchCode,
+    feedbackOpen: showFeedback,
+    compact: false,
+  }, {
+    onToggleDrawBoundary: () => setDrawMode(m => (m === 'boundary' ? 'idle' : 'boundary')),
+    onToggleZoneEdit: handleToggleZoneEdit,
+    onToggleBoundaryLock: () => setBoundariesUnlocked(u => !u),
+    onDropPin: handleTogglePinDrop,
+    onEditCommandBase: handleOpenCommandBaseEditor,
+    onGenerate: handleGenerateZones,
+    onSendOut: async () => { await publishSearch(searchId); },
+    onCopyLink: handleCopyPickerLink,
+    onComplete: handleComplete,
+    onReportIssue: () => setShowFeedback(s => !s),
+    onSignOut: onLogout,
+  });
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '8px 16px', background: '#1e293b', color: '#f8fafc', alignItems: 'center' }}>
-        <button onClick={onBack} style={{ background: 'transparent', padding: '4px 8px' }}>← Searches</button>
-        <span style={{ fontWeight: 700, marginRight: 8 }}>{searchName || 'SAR Command'}</span>
-        {searchCode && (
-          <span
-            title="Telegram bind code — send /bind {code} in the group"
-            style={{ fontSize: 12, fontFamily: 'monospace', background: '#334155', color: '#f8fafc', padding: '3px 8px', borderRadius: 4, marginRight: 8 }}>
-            Bind: {searchCode}
-          </span>
-        )}
-
-        {/* Step 1: draw one or more boundaries — stays available once active so
-            command can extend a live search, not just during initial setup */}
-        {!readOnly && (
-          <button
-            onClick={() => setDrawMode(m => m === 'boundary' ? 'idle' : 'boundary')}
-            style={{ background: drawMode === 'boundary' ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {drawMode === 'boundary'
-              ? '✏ Drawing boundary… (double-click to finish)'
-              : boundaries.length ? '📍 Add Boundary' : '📍 Step 1: Draw Search Boundary'}
-          </button>
-        )}
-
-        {/* Reshape the selected zone by dragging its vertices. Only one zone at
-            a time — Draw holds that zone alone while the mode is on. */}
-        {!readOnly && selectedZoneId && (
-          <button
-            onClick={handleToggleZoneEdit}
-            style={{ background: zoneEditId ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {zoneEditId
-              ? '✓ Done reshaping'
-              : `✎ Reshape zone ${zones.find(z => z.id === selectedZoneId)?.number ?? ''}`}
-          </button>
-        )}
-        {zoneEditError && (
-          <span style={{ color: '#fca5a5', fontSize: 13 }}>{zoneEditError}</span>
-        )}
-
-        {/* Boundaries with zones stay locked (visible, not draggable) unless
-            explicitly unlocked — see unlockedBoundaryIds' comment. Only shown
-            once there's something to protect. */}
-        {!readOnly && boundaries.some(b => zones.some(z => zoneBelongsTo(z, b.id))) && (
-          <button
-            onClick={() => setBoundariesUnlocked(u => !u)}
-            title={boundariesUnlocked ? 'Boundaries can be dragged — click to lock' : 'Boundaries are locked against accidental drags'}
-            style={{ background: boundariesUnlocked ? '#f59e0b' : '#334155', padding: '4px 12px' }}>
-            {boundariesUnlocked ? '🔓 Boundaries Unlocked' : '🔒 Boundaries Locked'}
-          </button>
-        )}
-
-        {/* Drop a pin with a note anywhere on the map — visible to searchers. */}
-        {!readOnly && (
-          <button
-            onClick={handleTogglePinDrop}
-            style={{ background: pinDropMode ? '#7c3aed' : '#334155', padding: '4px 12px' }}>
-            {pinDropMode ? '📌 Click map to drop pin…' : '📌 Drop Pin'}
-          </button>
-        )}
-
-        {/* A search's home base — the map auto-flies here once when the
-            search is opened, so command doesn't start zoomed out to the LA
-            basin default. Inline field, not window.prompt: a native prompt()
-            dialog turned out to be easy to miss/inaccessible in some
-            environments (field feedback 2026-09-17). */}
-        {!readOnly && editingCommandBase && (
-          <>
-            <input
-              value={commandBaseInput}
-              onChange={e => setCommandBaseInput(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') handleSaveCommandBase(); if (e.key === 'Escape') setEditingCommandBase(false); }}
-              placeholder="Command base address"
-              autoFocus
-              style={{ width: 220, padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }} />
-            <button onClick={handleSaveCommandBase} disabled={savingCommandBase}
-              style={{ background: '#3b82f6', padding: '4px 12px', fontWeight: 600 }}>
-              {savingCommandBase ? 'Saving…' : 'Save'}
-            </button>
-            <button onClick={() => setEditingCommandBase(false)} style={{ background: '#334155', padding: '4px 12px' }}>
-              Cancel
-            </button>
-          </>
-        )}
-        {!readOnly && !editingCommandBase && (
-          <button onClick={handleOpenCommandBaseEditor} title={commandBase?.address}
-            style={{ background: '#334155', padding: '4px 12px', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            🏠 {commandBase ? commandBase.address : 'Set Command Base'}
-          </button>
-        )}
-        {commandBaseError && (
-          <span style={{ color: '#fca5a5', fontSize: 13 }}>{commandBaseError}</span>
-        )}
-
-        {/* Step 2: zone count (command types the total; walked/driven suggester
-            removed 2026-07-16 — it proposed absurd counts like 1031) */}
-        {!readOnly && boundaries.length > 0
-          && boundaries.some(b => !zones.some(z => zoneBelongsTo(z, b.id))) && (
-          <>
-            <span style={{ fontSize: 13, opacity: 0.7 }}>
-              {zones.length ? 'Zones for new boundary' : 'Step 2: Zones'}
-            </span>
-            <input
-              type="number" min={1} value={zoneCount}
-              onChange={e => setZoneCount(Math.max(1, Number(e.target.value)))}
-              style={{ width: 64, padding: '3px 6px', background: '#334155', border: 'none', color: '#f8fafc', borderRadius: 4 }} />
-            <button
-              onClick={handleGenerateZones}
-              disabled={generatingZones}
-              style={{ background: '#3b82f6', padding: '4px 12px', fontWeight: 600 }}>
-              {generatingZones ? generatingStatus || 'Generating…' : '🗺 Generate Zones'}
-            </button>
-            {generateError && (
-              <span style={{ color: '#fca5a5', fontSize: 13 }}>{generateError}</span>
-            )}
-            {generateNotice && (
-              <span style={{ color: '#fcd34d', fontSize: 13 }}>{generateNotice}</span>
-            )}
-          </>
-        )}
-
-        {/* Step 3: send out */}
-        {searchStatus === 'setup' && zones.length > 0 && (
-          <button
-            onClick={async () => { await publishSearch(searchId); }}
-            style={{ background: '#22c55e', padding: '4px 12px', fontWeight: 700 }}>
-            Step 3: Send Out Search
-          </button>
-        )}
-
-        {searchStatus === 'active' && (
-          <>
-            <span style={{ color: '#22c55e', fontWeight: 700, fontSize: 14 }}>● ACTIVE</span>
-            <button onClick={handleCopyPickerLink} style={{ background: '#334155', padding: '4px 12px' }}>
-              {copiedLink ? '✓ Copied' : '🔗 Copy Sign-Up Link'}
-            </button>
-            <button onClick={handleComplete} style={{ background: '#7f1d1d', padding: '4px 12px' }}>
-              ■ Complete Search
-            </button>
-          </>
-        )}
-
-        {readOnly && (
-          <span style={{ color: '#9ca3af', fontWeight: 700, fontSize: 14 }}>VIEWING COMPLETED SEARCH — READ ONLY</span>
-        )}
-
-        <span style={{ flex: 1 }} />
-        {/* Report a bug/feature straight from the search that surfaced it —
-            not gated by readOnly, reporting isn't a mutation of the search
-            itself, and a completed search can still have something worth
-            flagging. */}
-        <button onClick={() => setShowFeedback(s => !s)} style={{ background: showFeedback ? '#7c3aed' : '#334155', padding: '4px 12px' }}>
-          🐛 Report Issue
-        </button>
-        <button onClick={onLogout} style={{ background: '#334155', padding: '4px 12px' }}>Sign Out</button>
-      </div>
+      <DesktopToolbar
+        actions={actions}
+        searchName={searchName}
+        searchCode={searchCode}
+        readOnly={readOnly}
+        onBack={onBack}
+        zoneEditError={zoneEditError}
+        commandBaseEditor={{
+          editing: !readOnly && editingCommandBase,
+          value: commandBaseInput,
+          onChange: setCommandBaseInput,
+          onSave: handleSaveCommandBase,
+          onCancel: () => setEditingCommandBase(false),
+          saving: savingCommandBase,
+          error: commandBaseError,
+        }}
+        zoneCount={zoneCount}
+        onZoneCountChange={setZoneCount}
+        generateError={generateError}
+        generateNotice={generateNotice}
+      />
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
         <div style={{ position: 'relative', flex: 1, height: '100%' }}>
           <CommandMap
