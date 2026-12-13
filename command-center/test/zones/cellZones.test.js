@@ -228,7 +228,7 @@ describe('cellZones', () => {
       expect(loose.stats.profilesTried).toBe(1);
       expect(loose.stats.effortSpread).toBeLessThanOrEqual(3);
       // An impossible limit tries every setting and returns the most even result.
-      expect(tight.stats.profilesTried).toBe(4);
+      expect(tight.stats.profilesTried).toBe(5);
       expect(tight.stats.effortSpread).toBeLessThanOrEqual(loose.stats.effortSpread + 1e-9);
       expect(tight.zones).toHaveLength(12);
       // The default limit is 1.5.
@@ -275,7 +275,7 @@ describe('cellZones', () => {
 
   it('reports the scorecard numbers', () => {
     const { stats } = cellZones(square, 12, { streetLines: streets });
-    for (const key of ['thinStripsHandedOver', 'leftoversHandedOver', 'sliversHandedOver', 'runOuts', 'majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
+    for (const key of ['bordersStraightened', 'thinStripsHandedOver', 'leftoversHandedOver', 'sliversHandedOver', 'runOuts', 'majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
       expect(typeof stats[key]).toBe('number');
     }
     expect(stats.shapeWorst).toBeGreaterThan(0.2);

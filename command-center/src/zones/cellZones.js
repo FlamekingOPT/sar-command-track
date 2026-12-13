@@ -81,14 +81,17 @@ const MAJOR_TOLL_STEPS = [1, 0.6, 0.35, 0.2];
 //               for this small area above Pico")
 //   low, high — a hand-over may not leave the giving zone below, or the
 //               taking zone above, this band around a fair load
+//   straighten — when two interlocking zones are split again by a straight
+//               line (straightenPairs), both stay inside this band
 export const MAIN_ROAD_PROFILES = [
-  { name: 'hard', toll: 2.5, tolerance: 0.25, leftover: 0.5, low: 0.7, high: 1.3 },
-  { name: 'firm', toll: 2.5, tolerance: 0.2, leftover: 0.4, low: 0.75, high: 1.25 },
-  { name: 'medium', toll: 2.5, tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2 },
-  { name: 'gentle', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.8, high: 1.2 },
+  { name: 'hard', toll: 2.5, tolerance: 0.25, leftover: 0.5, low: 0.7, high: 1.3, straighten: [0.85, 1.15] },
+  { name: 'firm', toll: 2.5, tolerance: 0.2, leftover: 0.4, low: 0.75, high: 1.25, straighten: [0.85, 1.15] },
+  { name: 'medium', toll: 2.5, tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
+  { name: 'gentle', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
+  { name: 'even', toll: MAJOR_CROSS_ZONE_RADII, tolerance: 0.12, leftover: 0.3, low: 0.85, high: 1.15, straighten: [0.93, 1.07] },
 ];
 export const DEFAULT_MAX_SPREAD = 1.5;
-const NO_MAIN_ROADS = { name: 'off', low: 0.8, high: 1.2 };
+const NO_MAIN_ROADS = { name: 'off', low: 0.8, high: 1.2, straighten: [0.9, 1.1] };
 // Slivers (zone notes 2026-12-12: "unnecessary sliver"): a part of a zone no
 // more than two cells wide that sticks out of its bulk is handed to the
 // neighbour it touches most, when it holds no more than this share of a fair load.
@@ -522,6 +525,8 @@ function buildZones(boundary, zoneCount, {
   if (snapToStreets && snapSegs.length) {
     for (let pass = 0; pass < 3; pass++) {
       const a = profile.leftover ? handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, profile.leftover, profile) : 0;
+      // (Lab, 2026-12-13: also handing over block-wide lobes, width 2, put
+      // more main road inside zones and did not make zones squarer.)
       const b = handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, SLIVER_SHARE, profile);
       tidy.leftovers += a; tidy.slivers += b;
       if (!a && !b) break;
@@ -533,6 +538,12 @@ function buildZones(boundary, zoneCount, {
       tidy.evenedCells = evenOutCells(cells, nb, blocked, majorLink, zoneTarget);
       repairContiguity(cells, nb, blocked);
       if (refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget)) repairContiguity(cells, nb, blocked);
+    }
+    // Straight borders: two zones that interlock are split again by one
+    // straight line along the street grid.
+    if (profile.straighten) {
+      tidy.straightened = straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, profile.straighten, streetGridAngle(snapSegs));
+      if (tidy.straightened) repairContiguity(cells, nb, blocked);
     }
   }
   const openGround = cells.map(c => OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7));
@@ -766,6 +777,7 @@ function buildZones(boundary, zoneCount, {
       mergedAcrossBarrier,
       leftoversHandedOver: tidy.leftovers,
       sliversHandedOver: tidy.slivers,
+      bordersStraightened: tidy.straightened ?? 0,
       thinStripsHandedOver: 0,
       majorInsideM: Math.round([...majorIn.values()].reduce((t, v) => t + v, 0)),
       zonesCutByMajor: [...majorIn.values()].filter(v => v >= 150).length,
@@ -1899,6 +1911,136 @@ function zoneLoads(cells, zoneCount) {
   return load;
 }
 
+// The direction most streets run in, as an angle in [0, π/2) (streets at
+// right angles to it count as the same grid).
+function streetGridAngle(segs) {
+  const BINS = 30;
+  const hist = new Float64Array(BINS);
+  for (const [ax, ay, bx, by] of segs) {
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 1) continue;
+    let a = Math.atan2(by - ay, bx - ax) % (Math.PI / 2);
+    if (a < 0) a += Math.PI / 2;
+    hist[Math.min(BINS - 1, Math.floor((a / (Math.PI / 2)) * BINS))] += len;
+  }
+  let best = 0;
+  for (let b = 1; b < BINS; b++) if (hist[b] > hist[best]) best = b;
+  return ((best + 0.5) / BINS) * (Math.PI / 2);
+}
+
+// Straight borders (zone notes 2026-12-13: "zone 10 should end at Charleville
+// not include this stray piece", "why is this shaped like this instead of
+// keeping square/polygon"). Two neighbouring zones whose shared border is a
+// staircase are taken together and split again by one straight line, along
+// or across the street grid, placed where it costs least (on a street, on a
+// main road for preference) while both zones stay inside the load band. The
+// new split is kept only when the border between the two gets clearly
+// shorter and both zones stay in one piece. Borders already on a main road
+// or barrier are left alone.
+const STRAIGHTEN_GAIN = 0.85;
+const STRAIGHTEN_PASSES = 6;
+function straightenPairs(cells, nb, blocked, streetLink, majorLink, zoneTarget, band, gridAngle) {
+  const n = cells.length;
+  const linkCost = (i, d) => (majorLink[i * 6 + d] || blocked[i * 6 + d] ? MAJOR_BORDER_COST : streetLink[i * 6 + d] ? STREET_BORDER_COST : 1);
+  const load = zoneLoads(cells, zoneTarget.length);
+  const dirs = [gridAngle, gridAngle + Math.PI / 2].map(a => [Math.cos(a), Math.sin(a)]);
+  const side = new Int8Array(n); // scratch: 1 = low side, 2 = high side, 0 = not in the pair
+  let changed = 0;
+  for (let pass = 0; pass < STRAIGHTEN_PASSES; pass++) {
+    const pairs = new Map();
+    for (let i = 0; i < n; i++) {
+      for (let d = 0; d < 3; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0 || cells[j].zone === cells[i].zone) continue;
+        const A = Math.min(cells[i].zone, cells[j].zone), B = Math.max(cells[i].zone, cells[j].zone);
+        const key = A * 100000 + B;
+        if (!pairs.has(key)) pairs.set(key, { A, B, links: 0, walls: 0 });
+        const p = pairs.get(key);
+        p.links++;
+        if (majorLink[i * 6 + d] || blocked[i * 6 + d]) p.walls++;
+      }
+    }
+    const order = [...pairs.values()].filter(p => p.links >= 4 && p.walls < 0.6 * p.links).sort((p, q) => q.links - p.links || p.A - q.A || p.B - q.B);
+    const members = new Map();
+    for (let i = 0; i < n; i++) { const z = cells[i].zone; if (!members.has(z)) members.set(z, []); members.get(z).push(i); }
+    const touched = new Set();
+    let passChanged = 0;
+    for (const p of order) {
+      if (touched.has(p.A) || touched.has(p.B)) continue;
+      const mA = members.get(p.A), mB = members.get(p.B);
+      const all = [...mA, ...mB];
+      const total = load[p.A] + load[p.B];
+      // Cost of the border between the two as it is.
+      const borderCost = () => {
+        let c = 0;
+        for (const i of all) for (let d = 0; d < 6; d++) {
+          const j = nb[i * 6 + d];
+          if (j > i && side[j] && side[j] !== side[i]) c += linkCost(i, d);
+        }
+        return c;
+      };
+      for (const i of mA) side[i] = 1;
+      for (const i of mB) side[i] = 2;
+      const before = borderCost();
+      let best = null;
+      for (const [ux, uy] of dirs) {
+        const proj = i => cells[i].x * ux + cells[i].y * uy;
+        const sorted = all.slice().sort((a, b) => proj(a) - proj(b) || a - b);
+        const meanA = mA.reduce((t, i) => t + proj(i), 0) / mA.length, meanB = mB.reduce((t, i) => t + proj(i), 0) / mB.length;
+        const lowZone = meanA <= meanB ? p.A : p.B, highZone = lowZone === p.A ? p.B : p.A;
+        for (const i of all) side[i] = 2;
+        let cost = 0, lowLoad = 0;
+        for (let k = 0; k < sorted.length - 1; k++) {
+          const i = sorted[k];
+          // Moving cell i to the low side: its links to high-side cells become border, those to low-side cells stop being border.
+          for (let d = 0; d < 6; d++) {
+            const j = nb[i * 6 + d];
+            if (j < 0 || !side[j]) continue;
+            cost += side[j] === 2 ? linkCost(i, d) : -linkCost(i, d);
+          }
+          side[i] = 1;
+          lowLoad += cells[i].effort;
+          const rLow = lowLoad / zoneTarget[lowZone], rHigh = (total - lowLoad) / zoneTarget[highZone];
+          if (rLow < band[0] || rLow > band[1] || rHigh < band[0] || rHigh > band[1]) continue;
+          // Only between rows: the next cell lies clearly farther along.
+          if (proj(sorted[k + 1]) - proj(i) < 1e-6) continue;
+          const score = cost * (1 + Math.abs(rLow - rHigh));
+          if (!best || score < best.score) best = { score, cost, k, sorted, lowZone, highZone };
+        }
+      }
+      for (const i of all) side[i] = 0;
+      if (!best || best.cost > STRAIGHTEN_GAIN * before) continue;
+      const old = all.map(i => cells[i].zone);
+      best.sorted.forEach((i, k) => { cells[i].zone = k <= best.k ? best.lowZone : best.highZone; });
+      // Both must stay in one piece.
+      const whole = z => {
+        const mine = all.filter(i => cells[i].zone === z);
+        if (!mine.length) return false;
+        const seen = new Set([mine[0]]);
+        const stack = [mine[0]];
+        while (stack.length) {
+          const i = stack.pop();
+          for (let d = 0; d < 6; d++) {
+            const j = nb[i * 6 + d];
+            if (j < 0 || blocked[i * 6 + d] || cells[j].zone !== z || seen.has(j)) continue;
+            seen.add(j); stack.push(j);
+          }
+        }
+        return seen.size === mine.length;
+      };
+      if (!whole(p.A) || !whole(p.B)) { all.forEach((i, k) => { cells[i].zone = old[k]; }); continue; }
+      let lA = 0, lB = 0;
+      for (const i of all) { if (cells[i].zone === p.A) lA += cells[i].effort; else lB += cells[i].effort; }
+      load[p.A] = lA; load[p.B] = lB;
+      touched.add(p.A); touched.add(p.B);
+      passChanged++;
+    }
+    changed += passChanged;
+    if (!passChanged) break;
+  }
+  return changed;
+}
+
 // Even out the workload cell by cell: a cell on the edge of a heavier zone
 // moves to a lighter neighbouring zone. Never across a barrier or a main
 // road, never splitting the giving zone, and only where the cell already
@@ -1969,46 +2111,66 @@ function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share, ban
   return moved;
 }
 
-// Slivers: a zone's bulk is its largest group of inner cells (cells with no
-// neighbour in another zone) plus the cells touching that group. Whatever
-// else the zone holds is at most two cells wide; small such parts are handed
-// to the neighbour they touch most (not across a barrier, and across a main
-// road only if there is no other neighbour).
-function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share, band) {
+// Slivers and lobes: a zone's bulk is its largest group of cells lying more
+// than `width` cells in from the zone's edge, plus every cell within `width`
+// steps of that group. Whatever else the zone holds sticks out of the bulk
+// and is at most 2 × width cells wide; small such parts are handed to the
+// neighbour they touch most (not across a barrier, and across a main road
+// only if there is no other neighbour). width 1 = slivers, width 2 = lobes a
+// block or so wide (zone notes 2026-12-13: "zone 10 should end at Charleville
+// not include this stray piece", "why is this shaped like this instead of
+// keeping square/polygon").
+function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share, band, width = 1) {
   const n = cells.length;
-  const inner = new Uint8Array(n);
+  const open = (i, d) => !blocked[i * 6 + d];
+  // depth: 1 for a cell touching another zone, 2 for a cell touching those, …
+  const depth = new Int32Array(n);
+  let ring = [];
   for (let i = 0; i < n; i++) {
-    let all = true;
-    for (let d = 0; d < 6 && all; d++) {
+    for (let d = 0; d < 6; d++) {
       const j = nb[i * 6 + d];
-      if (j >= 0 && cells[j].zone !== cells[i].zone) all = false;
+      if (j >= 0 && cells[j].zone !== cells[i].zone) { depth[i] = 1; ring.push(i); break; }
     }
-    inner[i] = all ? 1 : 0;
   }
-  const notInner = Uint8Array.from(inner, v => 1 - v);
-  const groups = zonePieces(cells, nb, (i, d) => !blocked[i * 6 + d], notInner);
+  for (let level = 2; level <= width && ring.length; level++) {
+    const next = [];
+    for (const i of ring) {
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j >= 0 && !depth[j]) { depth[j] = level; next.push(j); }
+      }
+    }
+    ring = next;
+  }
+  const notInner = Uint8Array.from(depth, v => (v ? 1 : 0));
+  const groups = zonePieces(cells, nb, open, notInner);
   const core = new Map();
   for (const g of groups) if (!core.has(g.zone) || g.members.length > core.get(g.zone).members.length) core.set(g.zone, g);
   const kept = new Uint8Array(n);
   for (const g of core.values()) {
-    for (const i of g.members) {
-      kept[i] = 1;
-      for (let d = 0; d < 6; d++) {
-        const j = nb[i * 6 + d];
-        if (j >= 0 && cells[j].zone === g.zone && !blocked[i * 6 + d]) kept[j] = 1;
+    let edge = g.members;
+    for (const i of edge) kept[i] = 1;
+    for (let step = 0; step < width; step++) {
+      const next = [];
+      for (const i of edge) {
+        for (let d = 0; d < 6; d++) {
+          const j = nb[i * 6 + d];
+          if (j >= 0 && !kept[j] && cells[j].zone === g.zone && open(i, d)) { kept[j] = 1; next.push(j); }
+        }
       }
+      edge = next;
     }
   }
   // Zones too thin to have any inner cell are left alone.
   for (let i = 0; i < n; i++) if (!core.has(cells[i].zone)) kept[i] = 1;
-  const parts = zonePieces(cells, nb, (i, d) => !blocked[i * 6 + d], kept);
+  const parts = zonePieces(cells, nb, open, kept);
   const load = zoneLoads(cells, zoneTarget.length);
   let moved = 0;
   // One or two stray cells are just a ragged corner; the street snap deals with those.
   for (const p of parts.sort((a, b) => a.effort - b.effort)) {
     if (p.members.length < 3 || p.effort > share * zoneTarget[p.zone]) continue;
-    if (handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d], load, zoneTarget, band)
-      || handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d], load, zoneTarget, band)) moved++;
+    if (handOver(p, cells, nb, (i, d) => open(i, d) && !majorLink[i * 6 + d], load, zoneTarget, band)
+      || handOver(p, cells, nb, open, load, zoneTarget, band)) moved++;
   }
   return moved;
 }
