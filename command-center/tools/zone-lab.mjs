@@ -27,6 +27,8 @@ const TILE_SIZE_DEG = 0.05;
 
 // Hand-drawn test boundaries, picked for the failure cases in docs/HANDOFF.md.
 const CASES = [
+  { name: 'Mid-Wilshire: Olympic / Pico / San Vicente (zone notes 2026-12-12, approx.)', count: 25, ring: [
+    [-118.3662, 34.0782], [-118.3309, 34.0805], [-118.3230, 34.0535], [-118.3645, 34.0441], [-118.3662, 34.0782]] },
   { name: 'Pico-Robertson / Beverly Hills grid (test search 2026-12-12, approx.)', count: 20, ring: [
     [-118.3995, 34.0445], [-118.3685, 34.0445], [-118.3685, 34.0765], [-118.3995, 34.0765], [-118.3995, 34.0445]] },
   { name: 'Beverly Hills + LA Country Club (streetless golf course)', count: 35, ring: [
@@ -259,7 +261,7 @@ for (const c of CASES.filter((_, i) => !ONLY.length || ONLY.includes(i))) {
   const hexMs = Date.now() - t;
   const hexOrdered = orderZonesForNumbering(hex.zones);
   t = Date.now();
-  const cell = cellZones(boundary, c.count, { streetLines, barrierLines });
+  const cell = cellZones(boundary, c.count, { streetLines, barrierLines, mainRoads: process.env.LAB_MAINROADS ?? 'balanced' });
   const cellMs = Date.now() - t;
   const cellOrdered = orderZonesForNumbering(cell.zones);
   const distToLine = nearestLineIndex([...streetLines, ...barrierLines], boundary);

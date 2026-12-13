@@ -220,6 +220,16 @@ describe('cellZones', () => {
       expect(Math.max(...efforts) / Math.min(...efforts)).toBeLessThan(1.6);
     });
 
+    it('strict holds the main road at least as well as balanced', () => {
+      const balanced = cellZones(square, 12, { streetLines: withRoad });
+      const strict = cellZones(square, 12, { streetLines: withRoad, mainRoads: 'strict' });
+      expect(strict.zones).toHaveLength(12);
+      expect(lineInsideZones(strict.zones, roadLng)).toBeLessThanOrEqual(lineInsideZones(balanced.zones, roadLng) + 150);
+      const covered = strict.zones.reduce((t, z) => t + turf.area(z), 0);
+      expect(covered / turf.area(square)).toBeGreaterThan(0.999);
+      expect(overlapArea(strict.zones) / turf.area(square)).toBeLessThan(1e-6);
+    });
+
     it('is deterministic with main roads', () => {
       const a = cellZones(square, 12, { streetLines: withRoad }).zones.map(z => JSON.stringify(z.geometry));
       const b = cellZones(square, 12, { streetLines: withRoad }).zones.map(z => JSON.stringify(z.geometry));
@@ -250,7 +260,7 @@ describe('cellZones', () => {
 
   it('reports the scorecard numbers', () => {
     const { stats } = cellZones(square, 12, { streetLines: streets });
-    for (const key of ['majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
+    for (const key of ['leftoversHandedOver', 'sliversHandedOver', 'runOuts', 'majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
       expect(typeof stats[key]).toBe('number');
     }
     expect(stats.shapeWorst).toBeGreaterThan(0.2);

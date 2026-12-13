@@ -70,6 +70,23 @@ const MAJOR_TOLL_STEPS = [1, 0.6, 0.35, 0.2];
 // "Even enough": no zone more than this share above or below its fair load.
 // 'strict' holds main roads harder at the cost of evenness; 'off' ignores them.
 export const MAIN_ROAD_TOLERANCE = { strict: 0.2, balanced: 0.12 };
+// …and 'strict' charges a much higher toll for crossing one.
+const MAIN_ROAD_TOLL = { strict: 2.5, balanced: MAJOR_CROSS_ZONE_RADII };
+// Leftovers (zone notes 2026-12-12: "zone 42 should have stopped at Pico, no
+// reason for this small area above Pico"): the part of a zone cut off from its
+// bulk by a main road is handed to the neighbour on its own side of the road
+// when it holds no more than this share of a fair load.
+export const MAIN_ROAD_LEFTOVER = { strict: 0.4, balanced: 0.3 };
+// Slivers (zone notes 2026-12-12: "unnecessary sliver"): a part of a zone no
+// more than two cells wide that sticks out of its bulk is handed to the
+// neighbour it touches most, when it holds no more than this share of a fair load.
+const SLIVER_SHARE = 0.3;
+// Neither hand-over may leave the giving zone below, or the taking zone
+// above, this band around a fair load (later evened out on other borders).
+// Lab runs (Mid-Wilshire, 2026-12-12): a wider band put more main road on
+// zone borders but left some zones with 2.4 times the work of others.
+const HANDOVER_LOW = 0.8;
+const HANDOVER_HIGH = 1.2;
 // Fine-tuning a border: a link on a main road costs this (an ordinary
 // street: STREET_BORDER_COST), so borders slide onto main roads first.
 const MAJOR_BORDER_COST = 0.03;
@@ -450,7 +467,7 @@ export function cellZones(boundary, zoneCount, {
     const k = Math.min(alloc[ci], list.length);
     const targets = new Array(k).fill(compEffort[ci] / k);
     zoneTarget.push(...targets);
-    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance });
+    const labels = k <= 1 ? new Int32Array(list.length) : clusterBalanced(list, cells, k, targets, cellArea, { nb, blocked, majorLink, R, unevenTolerance, tollRadii: MAIN_ROAD_TOLL[mainRoads] });
     list.forEach((i, m) => { cells[i].zone = zoneTotal + labels[m]; });
     zoneTotal += k;
   });
@@ -459,6 +476,23 @@ export function cellZones(boundary, zoneCount, {
   if (snapToStreets && snapSegs.length) {
     refineMoves = refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget);
     if (refineMoves) repairContiguity(cells, nb, blocked);
+  }
+  const tidy = { leftovers: 0, slivers: 0 };
+  if (snapToStreets && snapSegs.length) {
+    for (let pass = 0; pass < 3; pass++) {
+      const a = MAIN_ROAD_LEFTOVER[mainRoads] ? handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, MAIN_ROAD_LEFTOVER[mainRoads]) : 0;
+      const b = handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, SLIVER_SHARE);
+      tidy.leftovers += a; tidy.slivers += b;
+      if (!a && !b) break;
+      repairContiguity(cells, nb, blocked);
+    }
+    // Hand-overs leave some zones light and others heavy: even that out again
+    // across ordinary streets, then tidy the borders that moved.
+    if (tidy.leftovers || tidy.slivers) {
+      tidy.evenedCells = evenOutCells(cells, nb, blocked, majorLink, zoneTarget);
+      repairContiguity(cells, nb, blocked);
+      if (refineBordersToStreets(cells, nb, blocked, streetLink, majorLink, zoneTarget)) repairContiguity(cells, nb, blocked);
+    }
   }
   const openGround = cells.map(c => OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7));
 
@@ -689,6 +723,8 @@ export function cellZones(boundary, zoneCount, {
       compartments: compList.length,
       cutLinks,
       mergedAcrossBarrier,
+      leftoversHandedOver: tidy.leftovers,
+      sliversHandedOver: tidy.slivers,
       majorInsideM: Math.round([...majorIn.values()].reduce((t, v) => t + v, 0)),
       zonesCutByMajor: [...majorIn.values()].filter(v => v >= 150).length,
       shapeWorst: shapes.length ? Math.round(shapes[0] * 100) / 100 : 0,
@@ -806,7 +842,7 @@ function clusterBalanced(list, cells, k, targets, cellArea, grid = null) {
   // line distance plus whatever the cheapest cell-to-cell path adds on top of
   // a free straight run — a toll for each main road crossed, or the detour
   // around a barrier. Starts from the centres the first phase settled on.
-  const { nb, blocked, majorLink, R, unevenTolerance } = grid;
+  const { nb, blocked, majorLink, R, unevenTolerance, tollRadii } = grid;
   const local = new Map(list.map((g, t) => [g, t]));
   const adj = new Int32Array(m * 6).fill(-1);
   const toll = new Uint8Array(m * 6);
@@ -824,7 +860,7 @@ function clusterBalanced(list, cells, k, targets, cellArea, grid = null) {
   }
   if (!anyToll) return best ?? labels;
   const spacing = SQRT3 * R;
-  const fullToll = MAJOR_CROSS_ZONE_RADII * Math.sqrt(scale);
+  const fullToll = tollRadii * Math.sqrt(scale);
   // Cube coordinates of the "odd-q" hexagon layout, for free-run distances.
   const hx = list.map(i => cells[i].q);
   const hz = list.map(i => cells[i].r - (cells[i].q - (cells[i].q & 1)) / 2);
@@ -1761,6 +1797,178 @@ function snapCorners(graph, rawSegs, reach, R, edge = null) {
     }
   }
   return { place, via, snapped, undone, dropped, routed, offStreetM, runOuts: routes.filter(r => !r.dead && !r.pts.length && (outer.has(chains[r.ci][r.i]) || outer.has(chains[r.ci][r.j]))).length };
+}
+
+// Connected pieces of each zone, where two cells are joined only if `joined`
+// says so. Returns [{ zone, effort, members }].
+function zonePieces(cells, nb, joined, skip = null) {
+  const n = cells.length;
+  const seen = new Uint8Array(n);
+  const pieces = [];
+  for (let s = 0; s < n; s++) {
+    if (seen[s] || (skip && skip[s])) continue;
+    const info = { zone: cells[s].zone, effort: 0, members: [] };
+    const stack = [s];
+    seen[s] = 1;
+    while (stack.length) {
+      const i = stack.pop();
+      info.members.push(i);
+      info.effort += cells[i].effort;
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0 || seen[j] || (skip && skip[j]) || cells[j].zone !== info.zone || !joined(i, d)) continue;
+        seen[j] = 1;
+        stack.push(j);
+      }
+    }
+    pieces.push(info);
+  }
+  return pieces;
+}
+
+// Give a piece of a zone to the neighbouring zone it shares the most links
+// with, counting only links `ok` allows, and only if both zones stay within
+// the hand-over band. `load` (effort per zone) is kept up to date. Returns
+// true when it moved.
+function handOver(piece, cells, nb, ok, load, zoneTarget) {
+  if ((load[piece.zone] - piece.effort) / zoneTarget[piece.zone] < HANDOVER_LOW) return false;
+  const contact = new Map();
+  for (const i of piece.members) {
+    for (let d = 0; d < 6; d++) {
+      const j = nb[i * 6 + d];
+      if (j < 0 || cells[j].zone === piece.zone || !ok(i, d)) continue;
+      contact.set(cells[j].zone, (contact.get(cells[j].zone) ?? 0) + 1);
+    }
+  }
+  const fits = [...contact.entries()]
+    .filter(([z]) => (load[z] + piece.effort) / zoneTarget[z] <= HANDOVER_HIGH)
+    .sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+  if (!fits.length) return false;
+  const into = fits[0][0];
+  for (const i of piece.members) cells[i].zone = into;
+  load[piece.zone] -= piece.effort;
+  load[into] += piece.effort;
+  return true;
+}
+
+function zoneLoads(cells, zoneCount) {
+  const load = new Float64Array(zoneCount);
+  for (const c of cells) load[c.zone] += c.effort;
+  return load;
+}
+
+// Even out the workload cell by cell: a cell on the edge of a heavier zone
+// moves to a lighter neighbouring zone. Never across a barrier or a main
+// road, never splitting the giving zone, and only where the cell already
+// touches the lighter zone on two sides (so borders stay smooth).
+const EVEN_OUT_GAP = 0.08;
+function evenOutCells(cells, nb, blocked, majorLink, zoneTarget) {
+  const n = cells.length;
+  const load = zoneLoads(cells, zoneTarget.length);
+  const size = new Int32Array(zoneTarget.length);
+  for (const c of cells) size[c.zone]++;
+  let moves = 0;
+  for (let pass = 0; pass < 80; pass++) {
+    let changed = 0;
+    for (let i = 0; i < n; i++) {
+      const A = cells[i].zone;
+      if (size[A] <= 3) continue;
+      let own = 0, hemmed = false;
+      const touch = new Map();
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j < 0) continue;
+        if (blocked[i * 6 + d]) { hemmed = true; continue; }
+        const z = cells[j].zone;
+        if (z === A) own++;
+        else if (!majorLink[i * 6 + d]) touch.set(z, (touch.get(z) ?? 0) + 1);
+      }
+      if (hemmed || own === 0 || !touch.size) continue;
+      let runs = 0;
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d], jPrev = nb[i * 6 + ((d + 5) % 6)];
+        if (j >= 0 && cells[j].zone === A && !(jPrev >= 0 && cells[jPrev].zone === A)) runs++;
+      }
+      if (runs !== 1) continue;
+      const e = cells[i].effort;
+      const rA = load[A] / zoneTarget[A];
+      let B = -1, rB = Infinity;
+      for (const [z, links] of touch) {
+        const r = load[z] / zoneTarget[z];
+        if (links >= 2 && (r < rB - 1e-12 || (Math.abs(r - rB) <= 1e-12 && z < B))) { rB = r; B = z; }
+      }
+      if (B < 0 || rA - rB < EVEN_OUT_GAP) continue;
+      if ((load[A] - e) / zoneTarget[A] < (load[B] + e) / zoneTarget[B]) continue; // would overshoot
+      cells[i].zone = B;
+      load[A] -= e; load[B] += e;
+      size[A]--; size[B]++;
+      changed++;
+    }
+    moves += changed;
+    if (!changed) break;
+  }
+  return moves;
+}
+
+// Main-road leftovers: within each zone, the cells a main road cuts off from
+// the zone's bulk. A small leftover joins the zone on its own side of the road.
+function handOverLeftovers(cells, nb, blocked, majorLink, zoneTarget, share) {
+  const open = (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d];
+  const pieces = zonePieces(cells, nb, open);
+  const bulk = new Map();
+  for (const p of pieces) if (!bulk.has(p.zone) || p.effort > bulk.get(p.zone).effort) bulk.set(p.zone, p);
+  const load = zoneLoads(cells, zoneTarget.length);
+  let moved = 0;
+  // Smallest first; a lone cell (a median strip) is not worth a hand-over.
+  for (const p of pieces.sort((a, b) => a.effort - b.effort)) {
+    if (bulk.get(p.zone) === p || p.members.length < 2 || p.effort > share * zoneTarget[p.zone]) continue;
+    if (handOver(p, cells, nb, open, load, zoneTarget)) moved++;
+  }
+  return moved;
+}
+
+// Slivers: a zone's bulk is its largest group of inner cells (cells with no
+// neighbour in another zone) plus the cells touching that group. Whatever
+// else the zone holds is at most two cells wide; small such parts are handed
+// to the neighbour they touch most (not across a barrier, and across a main
+// road only if there is no other neighbour).
+function handOverSlivers(cells, nb, blocked, majorLink, zoneTarget, share) {
+  const n = cells.length;
+  const inner = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    let all = true;
+    for (let d = 0; d < 6 && all; d++) {
+      const j = nb[i * 6 + d];
+      if (j >= 0 && cells[j].zone !== cells[i].zone) all = false;
+    }
+    inner[i] = all ? 1 : 0;
+  }
+  const notInner = Uint8Array.from(inner, v => 1 - v);
+  const groups = zonePieces(cells, nb, (i, d) => !blocked[i * 6 + d], notInner);
+  const core = new Map();
+  for (const g of groups) if (!core.has(g.zone) || g.members.length > core.get(g.zone).members.length) core.set(g.zone, g);
+  const kept = new Uint8Array(n);
+  for (const g of core.values()) {
+    for (const i of g.members) {
+      kept[i] = 1;
+      for (let d = 0; d < 6; d++) {
+        const j = nb[i * 6 + d];
+        if (j >= 0 && cells[j].zone === g.zone && !blocked[i * 6 + d]) kept[j] = 1;
+      }
+    }
+  }
+  // Zones too thin to have any inner cell are left alone.
+  for (let i = 0; i < n; i++) if (!core.has(cells[i].zone)) kept[i] = 1;
+  const parts = zonePieces(cells, nb, (i, d) => !blocked[i * 6 + d], kept);
+  const load = zoneLoads(cells, zoneTarget.length);
+  let moved = 0;
+  // One or two stray cells are just a ragged corner; the street snap deals with those.
+  for (const p of parts.sort((a, b) => a.effort - b.effort)) {
+    if (p.members.length < 3 || p.effort > share * zoneTarget[p.zone]) continue;
+    if (handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d] && !majorLink[i * 6 + d], load, zoneTarget)
+      || handOver(p, cells, nb, (i, d) => !blocked[i * 6 + d], load, zoneTarget)) moved++;
+  }
+  return moved;
 }
 
 // Shift zone borders onto streets: a border cell changes zone when that
