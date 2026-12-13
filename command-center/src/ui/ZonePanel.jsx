@@ -26,7 +26,7 @@ function TabButton({ active, onClick, children }) {
   );
 }
 
-export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChange, onZoneClick, onSendMessage, selectedZoneId = null, readOnly = false, tab = 'zones', onTabChange, ledger = EMPTY_LEDGER, selectedPinKey = null, onPinSelect, onPinDelete }) {
+export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChange, onZoneClick, onSendMessage, selectedZoneId = null, readOnly = false, tab = 'zones', onTabChange, ledger = EMPTY_LEDGER, selectedPinKey = null, onPinSelect, onPinDelete, compact = false }) {
   const sorted = [...zones].sort((a, b) => a.number - b.number);
   const [width, setWidth] = useState(DEFAULT_WIDTH);
   const dragState = useRef(null);
@@ -80,14 +80,16 @@ export function ZonePanel({ zones, volunteers = {}, messages = [], onStatusChang
   const unassignedCount = zones.filter(z => !z.assignedTo).length;
 
   return (
-    <div style={{ position: 'relative', width, flexShrink: 0, overflowY: 'auto', background: '#fafafa', borderLeft: '1px solid #e5e7eb' }}>
-      <div
+    <div style={compact
+      ? { position: 'relative', width: '100%', flex: 1, overflowY: 'auto', background: '#fafafa' }
+      : { position: 'relative', width, flexShrink: 0, overflowY: 'auto', background: '#fafafa', borderLeft: '1px solid #e5e7eb' }}>
+      {!compact && <div
         onMouseDown={handleResizeStart}
         style={{
           position: 'absolute', top: 0, left: 0, bottom: 0, width: 6,
           cursor: 'col-resize', transform: 'translateX(-3px)',
         }}
-      />
+      />}
       <div style={{ position: 'sticky', top: 0, zIndex: 1, background: '#fafafa', borderBottom: '1px solid #ececec' }}>
         <div style={{ display: 'flex', borderBottom: tab === 'zones' ? '1px solid #ececec' : 'none' }}>
           <TabButton active={tab === 'zones'} onClick={() => onTabChange?.('zones')}>Zones ({zones.length})</TabButton>
