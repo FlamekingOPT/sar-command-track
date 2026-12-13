@@ -99,7 +99,7 @@ export const MAIN_ROAD_PROFILES = [
   // see roadBlocks): that can come out more even.
   { name: 'blocks-any', method: 'blocks', smallerRoads: false, cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
   { name: 'blocks-any-traded', method: 'blocks', smallerRoads: false, cutUneven: 1.12, trade: 'to-limit', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
-  { name: 'blocks-even', method: 'blocks', bandShare: 0.72, cutUneven: 1.06, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
+  { name: 'blocks-even', method: 'blocks', smallerRoads: false, bandShare: 0.72, cutUneven: 1.06, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'grid', method: 'grid', cutUneven: 1.12, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.88, 1.12] },
   { name: 'grid-even', method: 'grid', cutUneven: 1.05, trade: 'never', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
   { name: 'grid-traded', method: 'grid', cutUneven: 1.05, trade: 'to-limit', tolerance: 0.2, leftover: 0.3, low: 0.8, high: 1.2, straighten: [0.9, 1.1] },
@@ -112,6 +112,7 @@ export const MAIN_ROAD_PROFILES = [
 // Jack, 2026-12-13: 1.7 (was 1.5) — square zones on the Beverly Hills flats
 // came out 1.64 times uneven and were "best looking zones so far".
 export const DEFAULT_MAX_SPREAD = 1.7;
+const BLOCKS_ANY_EDGE = 0.9;
 const NO_MAIN_ROADS = { name: 'off', low: 0.8, high: 1.2, straighten: [0.9, 1.1] };
 // Slivers (zone notes 2026-12-12: "unnecessary sliver"): a part of a zone no
 // more than two cells wide that sticks out of its bulk is handed to the
@@ -255,11 +256,13 @@ export function cellZones(boundary, zoneCount, options = {}) {
   // settings that also holds, and the one leaving less main road inside
   // zones is kept (blocks lose where freeways already cut the area up).
   // Blocks are tried both ways (smallerRoads on and off); primary road inside
-  // a zone counts double.
+  // a zone counts double. Giving way across the smaller road is what the
+  // zone notes asked for, so it is kept unless the other way is clearly
+  // better (BLOCKS_ANY_EDGE) — a near-tie must not flip on a few streets.
   const cost = run => run.stats.majorInsideM + (run.stats.primaryInsideM ?? 0);
   const familyOf = p => (p.method !== 'blocks' ? null : p.smallerRoads === false ? 'any' : 'smaller');
   const done = new Set();
-  let best = null, byBlocks = null, tried = 0;
+  let best = null, byBlocks = null, smaller = null, any = null, tried = 0;
   for (let t = 0; t < profiles.length; t++) {
     const family = familyOf(profiles[t]);
     if (family && done.has(family)) continue;
@@ -270,7 +273,8 @@ export function cellZones(boundary, zoneCount, options = {}) {
     if (run.stats.effortSpread <= maxSpread) {
       if (family) {
         done.add(family);
-        if (!byBlocks || cost(run) < cost(byBlocks)) byBlocks = run;
+        if (family === 'smaller') smaller = run; else any = run;
+        byBlocks = any && (!smaller || cost(any) < BLOCKS_ANY_EDGE * cost(smaller)) ? any : smaller;
         continue;
       }
       best = byBlocks && cost(byBlocks) <= cost(run) ? byBlocks : run;
