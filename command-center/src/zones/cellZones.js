@@ -462,6 +462,37 @@ export function cellZones(boundary, zoneCount, {
   }
   const openGround = cells.map(c => OPEN_GROUND_M_PER_M2 * cellArea * Math.max(c.inside, 1 / 7));
 
+  // The search boundary, for running borders straight out to it (snapCorners).
+  const ringEdges = [];
+  for (const rings of polys) for (const ring of rings) {
+    for (let i = 0; i + 1 < ring.length; i++) ringEdges.push([ring[i][0], ring[i][1], ring[i + 1][0], ring[i + 1][1]]);
+  }
+  const searchEdge = {
+    inside: (x, y) => inPolygons(x, y, polys),
+    // Distance along the ray from (x, y) in direction (dx, dy) to the boundary, or null.
+    exit: (x, y, dx, dy) => {
+      let best = null;
+      for (const [ax, ay, bx, by] of ringEdges) {
+        const ex = bx - ax, ey = by - ay;
+        const den = dx * ey - dy * ex;
+        if (Math.abs(den) < 1e-12) continue;
+        const t = ((ax - x) * ey - (ay - y) * ex) / den;
+        const u = ((ax - x) * dy - (ay - y) * dx) / den;
+        if (t > 1e-6 && u >= 0 && u <= 1 && (best === null || t < best)) best = t;
+      }
+      return best;
+    },
+    nearest: (x, y) => {
+      let best = null, bd = Infinity;
+      for (const [ax, ay, bx, by] of ringEdges) {
+        const c = closestOnSegment(x, y, ax, ay, bx, by);
+        if (c[2] < bd) { bd = c[2]; best = c; }
+      }
+      return best;
+    },
+    crosses: (a, b) => ringEdges.some(e => segmentsCross(a[0], a[1], b[0], b[1], e[0], e[1], e[2], e[3])),
+  };
+
   // ---- 6. outlines ---------------------------------------------------------
   const outline = () => {
     const byZone = new Map();
@@ -475,7 +506,7 @@ export function cellZones(boundary, zoneCount, {
     const graph = { pos: new Map(), adj: new Map(), outer: new Set(), across: new Map() };
     const traced = [...byZone.entries()].map(([id, list]) => ({ id, list, rings: traceRings(list, cells, index, R, graph) }));
     let snap = { place: null, via: null, snapped: 0, undone: 0, dropped: 0, routed: 0 };
-    if (snapToStreets && snapSegs.length) snap = snapCorners(graph, snapSegs, SNAP_RADIUS_CELLS * R, R);
+    if (snapToStreets && snapSegs.length) snap = snapCorners(graph, snapSegs, SNAP_RADIUS_CELLS * R, R, searchEdge);
     const zones = [], ids = [];
     for (const { id, list, rings } of traced) {
       const geometry = ringsToGeometry(rings, graph.pos, snap.place, snap.via, toLngLat);
@@ -497,6 +528,7 @@ export function cellZones(boundary, zoneCount, {
         snapsUndone: snap.undone,
         droppedCorners: snap.dropped,
         routedEdges: snap.routed,
+        runOuts: snap.runOuts ?? 0,
         reattachedFragments: reattached,
       },
       offStreetM: snap.offStreetM ?? 0,
@@ -1226,7 +1258,7 @@ function streetNetwork(rawSegs) {
   return net;
 }
 
-function snapCorners(graph, rawSegs, reach, R) {
+function snapCorners(graph, rawSegs, reach, R, edge = null) {
   const { pos, adj, outer, across } = graph;
   const net = streetNetwork(rawSegs);
   const segs = net.segs;
@@ -1476,6 +1508,63 @@ function snapCorners(graph, rawSegs, reach, R) {
     }
   }
 
+  // Run-out: the last stretch of a border, from where its street path ends to
+  // the hull, used to cut across to wherever the hull corner happened to sit —
+  // a small off-street jog right at the edge of the search area. Instead the
+  // border now carries straight on along its street (or, failing that,
+  // straight to the nearest point of the search boundary), and the hull corner
+  // moves to meet it. The hull corner stays outside the search area, and the
+  // hull edges either side of it may not cut into the area, so the final clip
+  // still leaves nothing uncovered.
+  let runOuts = 0;
+  if (edge) {
+    const byChain = chains.map(() => []);
+    for (const r of routes) byChain[r.ci].push(r);
+    chains.forEach((K, ci) => {
+      const rs = byChain[ci];
+      if (!rs.length) return;
+      for (const atEnd of [false, true]) {
+        const hi = atEnd ? K.length - 1 : 0;
+        const H = K[hi];
+        if (!outer.has(H) || place.has(H) || adj.get(H).size !== 3) continue;
+        let r = rs[0];
+        for (const q of rs) if (atEnd ? q.j > r.j : q.i < r.i) r = q;
+        const cIdx = atEnd ? r.j : r.i;
+        if (cIdx === hi) continue;
+        const C = place.get(K[cIdx]);
+        if (!C || !edge.inside(C[0], C[1])) continue;
+        const full = [place.get(K[r.i]), ...r.pts, place.get(K[r.j])];
+        const P = atEnd ? full[full.length - 2] : full[1];
+        const dirs = [];
+        const hl = Math.hypot(C[0] - P[0], C[1] - P[1]);
+        if (hl > 0.5) dirs.push([(C[0] - P[0]) / hl, (C[1] - P[1]) / hl]);
+        const near = edge.nearest(C[0], C[1]);
+        if (near && near[2] > 0.25) { const nl = Math.sqrt(near[2]); dirs.push([(near[0] - C[0]) / nl, (near[1] - C[1]) / nl]); }
+        const H0 = pos.get(H);
+        const hullNext = [...adj.get(H)].filter(k => outer.has(k));
+        for (const [dx, dy] of dirs) {
+          const t = edge.exit(C[0], C[1], dx, dy);
+          if (t === null || t > 4 * R) continue;
+          const reachOut = t + Math.max(2, 0.3 * R);
+          const Hn = [C[0] + dx * reachOut, C[1] + dy * reachOut];
+          const shift = Math.hypot(Hn[0] - H0[0], Hn[1] - H0[1]);
+          if (shift > 3 * R || edge.inside(Hn[0], Hn[1])) continue;
+          if (hullNext.some(k => edge.crosses(at(k), Hn))) continue;
+          place.set(H, Hn);
+          moved.set(H, shift);
+          const tail = atEnd ? { ci, i: cIdx, j: hi, pts: [], dead: false } : { ci, i: 0, j: cIdx, pts: [], dead: false };
+          routes.push(tail);
+          for (const [k, head] of [[K[tail.i], true], [K[tail.j], false]]) {
+            if (!endsAt.has(k)) endsAt.set(k, []);
+            endsAt.get(k).push({ r: tail, head });
+          }
+          runOuts++;
+          break;
+        }
+      }
+    });
+  }
+
   // The border as it stands: one span per street path, one per plain edge.
   const buildSpans = () => {
     const byChain = chains.map(() => []);
@@ -1671,7 +1760,7 @@ function snapCorners(graph, rawSegs, reach, R) {
       dropped++;
     }
   }
-  return { place, via, snapped, undone, dropped, routed, offStreetM };
+  return { place, via, snapped, undone, dropped, routed, offStreetM, runOuts: routes.filter(r => !r.dead && !r.pts.length && (outer.has(chains[r.ci][r.i]) || outer.has(chains[r.ci][r.j]))).length };
 }
 
 // Shift zone borders onto streets: a border cell changes zone when that

@@ -227,6 +227,27 @@ describe('cellZones', () => {
     });
   });
 
+  it('runs borders straight out to the search boundary along their street', () => {
+    const { zones, stats } = cellZones(square, 12, { streetLines: streets });
+    expect(stats.runOuts).toBeGreaterThan(0);
+    // Zone corners just inside the boundary (3 m to 60 m in) should sit on a
+    // street line of the 16x16 grid, not on an off-street jog.
+    const dLat = (N - S) / 16, dLng = (E - W) / 16;
+    const off = (v, origin, step) => Math.abs((v - origin) / step - Math.round((v - origin) / step)) * step;
+    let near = 0, onStreet = 0;
+    for (const z of zones) {
+      for (const [x, y] of z.geometry.coordinates[0]) {
+        const inM = Math.min((x - W) * 92000, (E - x) * 92000, (y - S) * 110574, (N - y) * 110574);
+        if (inM < 3 || inM > 60) continue;
+        near++;
+        if (off(y, S, dLat) * 110574 < 5 || off(x, W, dLng) * 92000 < 5) onStreet++;
+      }
+    }
+    // Before run-outs this grid left 6 extra corners just inside the edge.
+    expect(near).toBeLessThanOrEqual(1);
+    expect(near - onStreet).toBe(0);
+  });
+
   it('reports the scorecard numbers', () => {
     const { stats } = cellZones(square, 12, { streetLines: streets });
     for (const key of ['majorInsideM', 'zonesCutByMajor', 'shapeWorst', 'shapeMedian', 'zonesBelowShapeFloor', 'turnsPerZone']) {
